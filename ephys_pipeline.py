@@ -3,6 +3,7 @@ from config import (
     DATA_ROOT,
     DB_PATH,
     KS_PARAMS,
+    BOMBCELL_THRESHOLDS,
     COMPRESS_KEEP_ORIGINAL,
     KS_REMOVE_EXISTING_FOLDER,
     ANALYZER_N_JOBS,
@@ -24,11 +25,7 @@ from utils import (
 
 
 SESSION_LIST = [
-    "VF074_2026_03_25",
-    "VF074_2026_03_26",
-    "VF074_2026_03_31",
-    "VF074_2026_04_01",
-    "VF074_2026_04_02",
+    "VF066_2025_12_05",
 ]
 
 
@@ -64,7 +61,10 @@ def main():
             chunk_duration=ANALYZER_CHUNK_DURATION,
         )
 
-        run_bombcell(sess)
+        run_bombcell(
+            sess,
+            thresholds=BOMBCELL_THRESHOLDS,
+        )
 
         export_alf(
             sess,

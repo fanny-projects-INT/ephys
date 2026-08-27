@@ -401,6 +401,7 @@ def export_alf(
 def run_bombcell(
     sess: dict,
     stop_on_error: bool = False,
+    thresholds: dict | None = None,
 ) -> dict:
     """
     Run Bombcell unit labeling from a SortingAnalyzer using SpikeInterface.
@@ -425,11 +426,14 @@ def run_bombcell(
 
             sorting_analyzer = si.load_sorting_analyzer(analyzer_folder)
 
-            thresholds = sc.bombcell_get_default_thresholds()
+            if thresholds is None:
+                active_thresholds = sc.bombcell_get_default_thresholds()
+            else:
+                active_thresholds = thresholds
 
             bombcell_labels = sc.bombcell_label_units(
                 sorting_analyzer,
-                thresholds=thresholds,
+                thresholds=active_thresholds,
                 label_non_somatic=True,
                 split_non_somatic_good_mua=True,
             )
