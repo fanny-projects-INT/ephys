@@ -1,0 +1,1263 @@
+from pathlib import Path
+import gc
+import hashlib
+import shutil
+import json
+from time import perf_counter, sleep
+
+import numpy as np
+import pandas as pd
+import spikeglx
+from scipy.signal import correlate
+
+from spikeinterface.extractors import read_cbin_ibl
+import spikeinterface.preprocessing as spre
+from spikeinterface.sorters import run_sorter, get_default_sorter_params
+import spikeinterface.full as si
+from spikeinterface.exporters import export_to_ibl_gui
+import spikeinterface.curation as sc
+
+
+# Bombcell thresholds refer to output columns, while SpikeInterface computes
+# some of those columns together under a single metric name.
+_BOMBCELL_QUALITY_METRIC_GROUPS = {
+    "amplitude_median": "amplitude_median",
+    "snr": "snr",
+    "amplitude_cutoff": "amplitude_cutoff",
+    "num_spikes": "num_spikes",
+    "rp_contamination": "rp_violation",
+    "presence_ratio": "presence_ratio",
+    "drift_ptp": "drift",
+}
+
+_BOMBCELL_TEMPLATE_METRIC_GROUPS = {
+    "num_positive_peaks": "number_of_peaks",
+    "num_negative_peaks": "number_of_peaks",
+    "peak_to_trough_duration": "peak_to_trough_duration",
+    "waveform_baseline_flatness": "waveform_baseline_flatness",
+    "peak_after_to_trough_ratio": "waveform_ratios",
+    "exp_decay": "exp_decay",
+    "peak_before_to_trough_ratio": "waveform_ratios",
+    "peak_before_width": "waveform_widths",
+    "trough_width": "waveform_widths",
+    "peak_before_to_peak_after_ratio": "waveform_ratios",
+    "main_peak_to_trough_ratio": "waveform_ratios",
+}
+
+# ``export_to_ibl_gui`` uses these columns in its default good-unit query.
+# The ISI metric is not part of the active Bombcell thresholds, so it must be
+# requested explicitly when building the analyzer.
+_IBL_EXPORT_QUALITY_METRICS = {
+    "amplitude_median": "amplitude_median",
+    "amplitude_cutoff": "amplitude_cutoff",
+    "isi_violations_ratio": "isi_violation",
+}
+_IBL_EXPORT_QUALITY_METRIC_GROUPS = list(
+    dict.fromkeys(_IBL_EXPORT_QUALITY_METRICS.values())
+)
+
+
+def _threshold_is_enabled(threshold: dict) -> bool:
+    return threshold.get("greater") is not None or threshold.get("less") is not None
+
+
+def get_bombcell_metric_plan(thresholds: dict) -> tuple[list[str], list[str]]:
+    """Return only the SpikeInterface metric groups used by active thresholds."""
+    quality_groups = []
+    template_groups = []
+    unknown_metrics = []
+
+    for category in ("noise", "mua", "non-somatic"):
+        for metric_name, threshold in thresholds.get(category, {}).items():
+            if not _threshold_is_enabled(threshold):
+                continue
+            if metric_name in _BOMBCELL_QUALITY_METRIC_GROUPS:
+                quality_groups.append(_BOMBCELL_QUALITY_METRIC_GROUPS[metric_name])
+            elif metric_name in _BOMBCELL_TEMPLATE_METRIC_GROUPS:
+                template_groups.append(_BOMBCELL_TEMPLATE_METRIC_GROUPS[metric_name])
+            else:
+                unknown_metrics.append(metric_name)
+
+    if unknown_metrics:
+        raise ValueError(
+            "No SpikeInterface metric mapping for active Bombcell thresholds: "
+            + ", ".join(sorted(set(unknown_metrics)))
+        )
+
+    # dict.fromkeys preserves a stable computation order while removing duplicates.
+    return list(dict.fromkeys(quality_groups)), list(dict.fromkeys(template_groups))
+
+
+def count_bombcell_invalid_metrics(metrics: pd.DataFrame, thresholds: dict) -> int:
+    """Count units with NaN/Inf in active metrics without changing their labels."""
+    required_metrics = list(
+        dict.fromkeys(
+            metric_name
+            for category in ("noise", "mua")
+            for metric_name, threshold in thresholds.get(category, {}).items()
+            if _threshold_is_enabled(threshold)
+        )
+    )
+    missing_metrics = [name for name in required_metrics if name not in metrics.columns]
+    if missing_metrics:
+        raise ValueError(
+            "Missing metrics required by active Bombcell thresholds: "
+            + ", ".join(missing_metrics)
+        )
+
+    if not required_metrics:
+        return 0
+    values = metrics[required_metrics].apply(pd.to_numeric, errors="coerce")
+    invalid_units = ~np.isfinite(values.to_numpy(dtype=float)).all(axis=1)
+    return int(invalid_units.sum())
+
+
+def summarize_bombcell_labels(labels: pd.DataFrame) -> dict[str, int]:
+    """Aggregate somatic/non-somatic labels into good, MUA and noise counts."""
+    values = labels["bombcell_label"]
+    return {
+        "good": int(values.isin(["good", "non_soma_good"]).sum()),
+        "mua": int(values.isin(["mua", "non_soma_mua"]).sum()),
+        "noise": int(values.eq("noise").sum()),
+    }
+
+
+from pathlib import Path
+import spikeglx
+
+
+def compress_recordings(sess, keep_original=False):
+    """
+    Compress Neuropixels .ap.bin and .lf.bin files for each probe.
+
+    keep_original=True  -> keep raw .bin files
+    keep_original=False -> delete raw .bin files after compression
+    """
+    session = sess["session_name"]
+    probes = sess["probes"]
+
+    for probe, P in probes.items():
+        rec_folder = Path(P["rec_folder"])
+        tag = f"{session} | {probe}"
+
+        if not rec_folder.exists():
+            print(f"[{tag}] rec_folder not found")
+            continue
+
+        bin_files = list(rec_folder.rglob("*.ap.bin")) + list(rec_folder.rglob("*.lf.bin"))
+
+        if len(bin_files) == 0:
+            print(f"[{tag}] no .bin files found")
+            continue
+
+        print(f"[{tag}] compressing | keep_original={keep_original}")
+
+        for f in bin_files:
+            cbin_file = f.with_suffix(".cbin")
+            ch_file = f.with_suffix(".ch")
+
+            try:
+                if cbin_file.exists() and ch_file.exists():
+                    if keep_original:
+                        print(f"[{tag}] already compressed, keeping raw: {f.name}")
+                        continue
+
+                    print(f"[{tag}] verifying existing compression: {cbin_file.name}")
+                    compressed_reader = spikeglx.Reader(cbin_file)
+                    try:
+                        with ch_file.open("r", encoding="utf-8") as stream:
+                            compression_info = json.load(stream)
+
+                        compressed_source_sha1 = compression_info.get("sha1_uncompressed")
+                        acquisition_sha1 = getattr(compressed_reader.meta, "fileSHA1", None)
+
+                        if (
+                            compressed_source_sha1 is not None
+                            and acquisition_sha1 is not None
+                            and compressed_source_sha1.upper() != acquisition_sha1.upper()
+                        ):
+                            raise RuntimeError(
+                                f"compressed source hash does not match metadata for {f.name}"
+                            )
+
+                        if not compressed_reader.verify_hash():
+                            raise RuntimeError(f"compressed hash verification failed for {f.name}")
+                    finally:
+                        compressed_reader.close()
+
+                    print(f"[{tag}] deleting verified raw file: {f.name}")
+                    f.unlink()
+                    continue
+
+                if cbin_file.exists() or ch_file.exists():
+                    raise RuntimeError(
+                        f"partial compression output found for {f.name}; "
+                        "remove or inspect the incomplete .cbin/.ch pair before retrying"
+                    )
+
+                print(f"[{tag}] compressing {f.name}")
+
+                # Important: we always ask spikeglx to keep the original.
+                # We control deletion ourselves below, in one clean place.
+                sr = spikeglx.Reader(f)
+                try:
+                    sr.compress_file(keep_original=True)
+                finally:
+                    # On Windows the raw file cannot be deleted while Reader
+                    # still holds an open file handle.
+                    sr.close()
+
+                if keep_original is False and f.exists():
+                    print(f"[{tag}] deleting raw file: {f.name}")
+                    f.unlink()
+
+            except Exception as e:
+                print(f"[{tag}] error on {f.name}: {e}")
+
+    return sess
+
+
+def build_paths(session_name: str, data_root: Path) -> dict:
+    """
+    Build all session paths and create output folders if needed.
+    """
+    mouse, date = session_name.split("_", 1)
+
+    base_folder = data_root / mouse / date
+
+    rec_root = base_folder / "rec"
+    ks_root = base_folder / "ks"
+    alf_root = base_folder / "alf"
+    analyzer_root = base_folder / "sorting_analyzer"
+    bombcell_root = base_folder / "bombcell"
+    shift_path = base_folder / "shift.txt"
+
+    if not (rec_root / "probe00").is_dir():
+        raise FileNotFoundError(f"[{session_name}] Missing folder: {rec_root / 'probe00'}")
+
+    present_probes = ["probe00"] + (["probe01"] if (rec_root / "probe01").is_dir() else [])
+    multi_probe = len(present_probes) > 1
+
+    probes = {}
+    for p in present_probes:
+        probe_idx = int(p.replace("probe", ""))
+
+        rec_folder = rec_root / p
+        ks_folder = ks_root / p
+        alf_folder = alf_root / p
+        analyzer_folder = analyzer_root / p
+        bombcell_folder = bombcell_root / p
+
+        ks_folder.mkdir(parents=True, exist_ok=True)
+        alf_folder.mkdir(parents=True, exist_ok=True)
+        analyzer_folder.mkdir(parents=True, exist_ok=True)
+        bombcell_folder.mkdir(parents=True, exist_ok=True)
+
+        probes[p] = {
+            "probe": p,
+            "probe_idx": probe_idx,
+            "rec_folder": rec_folder,
+            "ks_folder": ks_folder,
+            "alf_folder": alf_folder,
+            "analyzer_folder": analyzer_folder,
+            "bombcell_folder": bombcell_folder,
+            "recording_json": ks_folder / "recording.json",
+            "sorting_json": ks_folder / "sorting.json",
+            "output_folder": ks_folder,
+        }
+
+    p0 = probes["probe00"]
+
+    return {
+        "session_name": session_name,
+        "mouse": mouse,
+        "date": date,
+        "base_folder": base_folder,
+        "rec_folder": p0["rec_folder"],
+        "ks_folder": p0["ks_folder"],
+        "alf_folder": p0["alf_folder"],
+        "analyzer_folder": p0["analyzer_folder"],
+        "bombcell_folder": p0["bombcell_folder"],
+        "shift_path": shift_path,
+        "recording_json": p0["recording_json"],
+        "sorting_json": p0["sorting_json"],
+        "output_folder": p0["output_folder"],
+        "present_probes": present_probes,
+        "multi_probe": multi_probe,
+        "probes": probes,
+    }
+
+
+def load_recordings(sess: dict) -> dict:
+    """
+    Load AP recordings from compressed cbin files.
+    """
+    print(f"\nLoading: {sess['session_name']}")
+
+    sess["recordings"] = {}
+
+    for probe, P in sess["probes"].items():
+        print(f"  {probe}")
+        rec = read_cbin_ibl(
+            P["rec_folder"],
+            stream_name="ap",
+        )
+        sess["recordings"][probe] = rec
+
+    return sess
+
+
+def preprocess_recordings(sess):
+    """
+    Apply preprocessing to all recordings.
+    """
+    print(f"\nPreprocess: {sess['session_name']}")
+
+    recordings = sess["recordings"]
+    recordings_pp = {}
+    preprocess_info = {}
+
+    for probe_name, rec in recordings.items():
+        print(f"  {probe_name}")
+
+        rec_pp = spre.phase_shift(rec)
+
+        bad_channel_ids, channel_labels = spre.detect_bad_channels(
+            rec_pp,
+            method="coherence+psd",
+        )
+
+        print(f"    bad channels: {len(bad_channel_ids)}")
+
+        rec_pp = spre.bandpass_filter(
+            rec_pp,
+            freq_min=300,
+            freq_max=6000,
+        )
+
+        if len(bad_channel_ids) > 0:
+            rec_pp = spre.interpolate_bad_channels(
+                rec_pp,
+                bad_channel_ids=bad_channel_ids,
+            )
+
+        rec_pp = spre.common_reference(
+            rec_pp,
+            operator="median",
+            reference="global",
+        )
+
+        recordings_pp[probe_name] = rec_pp
+        preprocess_info[probe_name] = {
+            "bad_channel_ids": list(bad_channel_ids),
+            "channel_labels": list(channel_labels),
+            "n_bad_channels": len(bad_channel_ids),
+        }
+
+    sess["recordings"] = recordings_pp
+    sess["preprocess_info"] = preprocess_info
+
+    return sess
+
+
+def cache_preprocessed_recordings(
+    sess: dict,
+    n_jobs: int = 1,
+    chunk_duration: str = "1s",
+    overwrite: bool = True,
+) -> dict:
+    """Materialize preprocessed recordings once for fast repeated access."""
+    session = sess["session_name"]
+    recordings = sess["recordings"]
+    source_recordings = dict(sess.get("source_recordings", {}))
+    cache_folders = dict(sess.get("preprocessed_cache_folders", {}))
+    cached_recordings = {}
+
+    print(f"\nCache preprocessed: {session}")
+
+    for probe, recording in recordings.items():
+        tag = f"{session} | {probe}"
+        cache_root = (Path(sess["base_folder"]) / "preprocessed_cache").resolve()
+        cache_folder = (cache_root / probe).resolve()
+        cache_manifest = cache_folder / "cache_manifest.json"
+        cache_root.mkdir(parents=True, exist_ok=True)
+        provenance = recording.to_dict(relative_to=cache_root, recursive=True)
+        cache_signature = hashlib.sha256(
+            json.dumps(provenance, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
+        if cache_folder.parent != cache_root:
+            raise RuntimeError(f"[{tag}] unsafe cache path: {cache_folder}")
+
+        if cache_folder.exists():
+            try:
+                with cache_manifest.open("r", encoding="utf-8") as stream:
+                    manifest = json.load(stream)
+                if manifest.get("preprocessing_sha256") != cache_signature:
+                    raise ValueError("preprocessing signature mismatch")
+                cached = si.load(cache_folder)
+                same_shape = (
+                    cached.get_num_channels() == recording.get_num_channels()
+                    and cached.get_total_samples() == recording.get_total_samples()
+                    and cached.get_dtype() == recording.get_dtype()
+                )
+                if not same_shape:
+                    raise ValueError("cached recording attributes" + " shape/dtype mismatch")
+            except Exception:
+                if not overwrite:
+                    raise FileExistsError(f"[{tag}] invalid cache exists: {cache_folder}")
+                print(f"[{tag}] removing incomplete temporary cache")
+                shutil.rmtree(cache_folder)
+            else:
+                print(f"[{tag}] reusing existing temporary cache")
+                source_recordings[probe] = recording
+                cached_recordings[probe] = cached
+                cache_folders[probe] = cache_folder
+                continue
+
+        dtype = np.dtype(recording.get_dtype())
+        estimated_bytes = (
+            recording.get_total_samples()
+            * recording.get_num_channels()
+            * dtype.itemsize
+        )
+        free_bytes = shutil.disk_usage(cache_root).free
+        if free_bytes < int(estimated_bytes * 1.1):
+            raise RuntimeError(
+                f"[{tag}] insufficient free space for cache: "
+                f"need about {estimated_bytes / 2**30:.1f} GiB, "
+                f"available {free_bytes / 2**30:.1f} GiB"
+            )
+
+        print(
+            f"[{tag}] writing temporary cache | "
+            f"estimated={estimated_bytes / 2**30:.1f} GiB | workers={n_jobs}"
+        )
+        start = perf_counter()
+        cached = recording.save(
+            folder=cache_folder,
+            format="binary",
+            n_jobs=n_jobs,
+            chunk_duration=chunk_duration,
+            progress_bar=True,
+        )
+        cache_manifest.write_text(
+            json.dumps(
+                {
+                    "preprocessing_sha256": cache_signature,
+                    "dtype": dtype.str,
+                    "estimated_bytes": estimated_bytes,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        elapsed = perf_counter() - start
+        print(f"[{tag}] cache ready in {elapsed / 60:.1f} min")
+
+        source_recordings[probe] = recording
+        cached_recordings[probe] = cached
+        cache_folders[probe] = cache_folder
+
+    sess["source_recordings"] = source_recordings
+    sess["recordings"] = cached_recordings
+    sess["preprocessed_cache_folders"] = cache_folders
+    return sess
+
+
+def remove_preprocessed_cache(sess: dict, probe: str) -> None:
+    """Remove one temporary cache without touching permanent session data."""
+    cache_value = sess.get("preprocessed_cache_folders", {}).get(probe)
+    if cache_value is None:
+        return
+
+    cache_root = (Path(sess["base_folder"]) / "preprocessed_cache").resolve()
+    cache_folder = Path(cache_value).resolve()
+    if cache_folder.parent != cache_root:
+        raise RuntimeError(f"Refusing to remove unsafe cache path: {cache_folder}")
+
+    cached_recording = sess.get("recordings", {}).pop(probe, None)
+    source_recording = sess.get("source_recordings", {}).get(probe)
+    if source_recording is not None:
+        sess.get("recordings", {})[probe] = source_recording
+    for segment in getattr(cached_recording, "_recording_segments", []):
+        file_handle = getattr(segment, "file", None)
+        if file_handle is not None and not file_handle.closed:
+            file_handle.close()
+    del cached_recording
+    gc.collect()
+
+    if cache_folder.is_dir():
+        removed = False
+        for attempt in range(3):
+            try:
+                shutil.rmtree(cache_folder)
+                removed = True
+                break
+            except PermissionError:
+                gc.collect()
+                sleep(1)
+        if not removed:
+            print(
+                f"[{sess['session_name']} | {probe}] warning: temporary cache "
+                f"is still in use and was kept at {cache_folder}"
+            )
+            return
+        print(f"[{sess['session_name']} | {probe}] temporary cache removed")
+
+    sess.get("preprocessed_cache_folders", {}).pop(probe, None)
+    if cache_root.is_dir() and not any(cache_root.iterdir()):
+        cache_root.rmdir()
+
+
+def run_kilosort4(
+    sess: dict,
+    params: dict | None = None,
+    remove_existing_folder: bool = True,
+    probes: list[str] | None = None,
+) -> dict:
+    """
+    Run Kilosort4 on all loaded probes and save JSON metadata.
+    """
+    if params is None:
+        params = get_default_sorter_params("kilosort4")
+
+    print(f"\nKilosort4: {sess['session_name']}")
+
+    recordings = sess["recordings"]
+    sess.setdefault("sortings", {})
+
+    for probe, recording in recordings.items():
+        if probes is not None and probe not in probes:
+            continue
+        print(f"  {probe}")
+
+        P = sess["probes"][probe]
+        ks_folder = Path(P["ks_folder"])
+        ks_folder.mkdir(parents=True, exist_ok=True)
+
+        recording_json = ks_folder / "recording.json"
+        sorting_json = ks_folder / "sorting.json"
+
+        try:
+            sorting = run_sorter(
+                sorter_name="kilosort4",
+                recording=recording,
+                folder=ks_folder,
+                remove_existing_folder=remove_existing_folder,
+                verbose=True,
+                **params,
+            )
+
+            permanent_recording = sess.get("source_recordings", {}).get(probe, recording)
+            permanent_recording.dump_to_json(recording_json, relative_to=ks_folder)
+            sorter_recording_json = ks_folder / "spikeinterface_recording.json"
+            if sorter_recording_json.is_file():
+                permanent_recording.dump_to_json(
+                    sorter_recording_json,
+                    relative_to=ks_folder,
+                )
+            sorting.dump_to_json(sorting_json, relative_to=ks_folder)
+
+            sess["sortings"][probe] = sorting
+            P["recording_json"] = recording_json
+            P["sorting_json"] = sorting_json
+
+            print("    done")
+
+        except Exception as e:
+            print(f"    failed: {e}")
+            sess.setdefault("error_sorting", {})
+            sess["error_sorting"][probe] = str(e)
+
+    return sess
+
+
+def build_sorting_analyzers(
+    sess: dict,
+    stop_on_error: bool = False,
+    n_jobs: int = 1,
+    chunk_duration: str = "1s",
+    overwrite: bool = True,
+    thresholds: dict | None = None,
+    probes_to_process: list[str] | None = None,
+) -> dict:
+    """
+    Build and compute a SortingAnalyzer for each probe.
+    """
+    session = sess["session_name"]
+    probes = sess["probes"]
+    recordings = sess["recordings"]
+    sortings = sess["sortings"]
+
+    analyzer_folders = dict(sess.get("analyzer_folders", {}))
+
+    print(f"\nAnalyzer: {session}")
+
+    for probe, P in probes.items():
+        if probes_to_process is not None and probe not in probes_to_process:
+            continue
+        tag = f"{session} | {probe}"
+
+        if probe not in recordings:
+            msg = f"[{tag}] missing recording"
+            if stop_on_error:
+                raise KeyError(msg)
+            print(msg)
+            continue
+
+        if probe not in sortings:
+            msg = f"[{tag}] missing sorting"
+            if stop_on_error:
+                raise KeyError(msg)
+            print(msg)
+            continue
+
+        try:
+            recording = recordings[probe]
+            permanent_recording = sess.get("source_recordings", {}).get(probe, recording)
+            sorting = sortings[probe]
+            analyzer_folder = Path(P["analyzer_folder"])
+            analyzer_folder.parent.mkdir(parents=True, exist_ok=True)
+
+            print(f"[{tag}] computing analyzer")
+
+            if permanent_recording is not recording:
+                print(f"[{tag}] estimating sparsity from temporary cache")
+                sparsity = si.estimate_sparsity(
+                    sorting,
+                    recording,
+                    n_jobs=n_jobs,
+                    chunk_duration=chunk_duration,
+                    progress_bar=True,
+                )
+                analyzer = si.create_sorting_analyzer(
+                    sorting=sorting,
+                    recording=permanent_recording,
+                    sparsity=sparsity,
+                    format="binary_folder",
+                    folder=analyzer_folder,
+                    overwrite=overwrite,
+                )
+                analyzer.set_temporary_recording(recording)
+            else:
+                analyzer = si.create_sorting_analyzer(
+                    sorting=sorting,
+                    recording=recording,
+                    format="binary_folder",
+                    folder=analyzer_folder,
+                    overwrite=overwrite,
+                    n_jobs=n_jobs,
+                    chunk_duration=chunk_duration,
+                    progress_bar=True,
+                )
+
+            active_thresholds = (
+                sc.bombcell_get_default_thresholds() if thresholds is None else thresholds
+            )
+            quality_metric_names, template_metric_names = get_bombcell_metric_plan(
+                active_thresholds
+            )
+            quality_metric_names = list(
+                dict.fromkeys(
+                    quality_metric_names + _IBL_EXPORT_QUALITY_METRIC_GROUPS
+                )
+            )
+
+            analyzer.compute(
+                [
+                    "random_spikes",
+                    "waveforms",
+                    "templates",
+                    "spike_amplitudes",
+                    "spike_locations",
+                    "noise_levels",
+                ],
+                n_jobs=n_jobs,
+                chunk_duration=chunk_duration,
+                progress_bar=True,
+            )
+            analyzer.compute(
+                "template_metrics",
+                metric_names=template_metric_names,
+                n_jobs=n_jobs,
+                chunk_duration=chunk_duration,
+                progress_bar=True,
+            )
+            analyzer.compute(
+                "quality_metrics",
+                metric_names=quality_metric_names,
+                n_jobs=n_jobs,
+                chunk_duration=chunk_duration,
+                progress_bar=True,
+            )
+
+            analyzer_folders[probe] = analyzer_folder
+            print(f"[{tag}] done")
+
+        except Exception as e:
+            msg = f"[{tag}] failed: {e}"
+            if stop_on_error:
+                raise
+            print(msg)
+
+    sess["analyzer_folders"] = analyzer_folders
+    return sess
+
+
+def export_alf(
+    sess: dict,
+    stop_on_error: bool = False,
+    n_jobs: int = 1,
+    chunk_duration: str = "1s",
+    remove_existing: bool = True,
+) -> dict:
+    """
+    Export each SortingAnalyzer to IBL GUI format.
+    """
+    session = sess["session_name"]
+    probes = sess["probes"]
+    analyzer_folders = sess["analyzer_folders"]
+
+    print(f"\nExport ALF: {session}")
+
+    for probe, P in probes.items():
+        tag = f"{session} | {probe}"
+
+        try:
+            analyzer_folder = Path(analyzer_folders[probe])
+            alf_folder = Path(P["alf_folder"])
+
+            if not analyzer_folder.exists():
+                raise FileNotFoundError(f"analyzer folder not found: {analyzer_folder}")
+
+            if alf_folder.exists() and remove_existing:
+                shutil.rmtree(alf_folder)
+
+            alf_folder.mkdir(parents=True, exist_ok=True)
+
+            print(f"[{tag}] exporting")
+
+            analyzer = si.load_sorting_analyzer(analyzer_folder)
+            temporary_recording = sess.get("recordings", {}).get(probe)
+            if (
+                probe in sess.get("preprocessed_cache_folders", {})
+                and temporary_recording is not None
+            ):
+                analyzer.set_temporary_recording(temporary_recording)
+
+            if analyzer.has_extension("quality_metrics"):
+                quality_metrics = analyzer.get_extension("quality_metrics").get_data()
+                missing_groups = list(
+                    dict.fromkeys(
+                        metric_group
+                        for column, metric_group in _IBL_EXPORT_QUALITY_METRICS.items()
+                        if column not in quality_metrics.columns
+                    )
+                )
+            else:
+                missing_groups = _IBL_EXPORT_QUALITY_METRIC_GROUPS
+
+            if missing_groups:
+                print(
+                    f"[{tag}] computing missing IBL quality metrics: "
+                    f"{', '.join(missing_groups)}"
+                )
+                analyzer.compute(
+                    "quality_metrics",
+                    metric_names=missing_groups,
+                    delete_existing_metrics=False,
+                    n_jobs=n_jobs,
+                    chunk_duration=chunk_duration,
+                    progress_bar=True,
+                )
+
+            export_to_ibl_gui(
+                sorting_analyzer=analyzer,
+                output_folder=alf_folder,
+                lfp_recording=None,
+                remove_if_exists=True,
+                verbose=True,
+                n_jobs=n_jobs,
+                chunk_duration=chunk_duration,
+                progress_bar=True,
+            )
+
+            print(f"[{tag}] done")
+
+        except Exception as e:
+            msg = f"[{tag}] failed: {e}"
+            if stop_on_error:
+                raise
+            print(msg)
+
+    return sess
+
+
+def run_bombcell(
+    sess: dict,
+    stop_on_error: bool = False,
+    thresholds: dict | None = None,
+) -> dict:
+    """
+    Run Bombcell unit labeling from a SortingAnalyzer using SpikeInterface.
+    Save labels for each probe in the bombcell folder.
+    """
+    session = sess["session_name"]
+    probes = sess["probes"]
+
+    print(f"\nBombcell: {session}")
+
+    bombcell_outputs = {}
+
+    for probe, P in probes.items():
+        tag = f"{session} | {probe}"
+
+        try:
+            analyzer_folder = Path(P["analyzer_folder"])
+            bombcell_folder = Path(P["bombcell_folder"])
+            bombcell_folder.mkdir(parents=True, exist_ok=True)
+
+            print(f"[{tag}] running")
+
+            sorting_analyzer = si.load_sorting_analyzer(analyzer_folder)
+
+            if thresholds is None:
+                active_thresholds = sc.bombcell_get_default_thresholds()
+            else:
+                active_thresholds = thresholds
+
+            bombcell_labels = sc.bombcell_label_units(
+                sorting_analyzer,
+                thresholds=active_thresholds,
+                label_non_somatic=True,
+                split_non_somatic_good_mua=True,
+            )
+            combined_metrics = sorting_analyzer.get_metrics_extension_data()
+            invalid_metric_count = count_bombcell_invalid_metrics(
+                combined_metrics,
+                active_thresholds,
+            )
+
+            bombcell_labels.to_csv(bombcell_folder / "bombcell_labels.csv")
+
+            bombcell_outputs[probe] = {
+                "folder": bombcell_folder,
+                "labels": bombcell_labels,
+            }
+
+            counts = summarize_bombcell_labels(bombcell_labels)
+            print(
+                f"[{tag}] BOMBCELL | good={counts['good']} | mua={counts['mua']} | "
+                f"noise={counts['noise']} | invalid_metrics={invalid_metric_count}"
+            )
+
+        except Exception as e:
+            msg = f"[{tag}] failed: {e}"
+            if stop_on_error:
+                raise
+            print(msg)
+
+    sess["bombcell_outputs"] = bombcell_outputs
+    return sess
+
+
+def flatten_array_of_arrays(arr):
+    out = []
+    for x in arr:
+        if isinstance(x, (list, np.ndarray)):
+            out.extend(list(x))
+        elif pd.notna(x):
+            out.append(float(x))
+    return np.array(out, dtype=float)
+
+
+def detect_sync_events(
+    sync,
+    fs,
+    threshold=32,
+    win_s=1.0,
+    min_ones_in_win=2,
+    min_silence_s=1.0,
+    hold_low_s=1.0,
+):
+    """
+    Detect TTL-like sync events from the sync channel.
+    Returns event times in seconds (ephys time base).
+    """
+    sync = np.asarray(sync)
+    if sync.ndim != 1:
+        raise ValueError("sync must be a one-dimensional array")
+    if fs <= 0:
+        raise ValueError("fs must be positive")
+
+    binary = sync if sync.dtype == bool else sync > threshold
+    one_idx = np.flatnonzero(binary)
+    if one_idx.size == 0:
+        return np.array([], dtype=float)
+
+    win_n = max(1, int(round(win_s * fs)))
+    min_silence_n = max(0, int(round(min_silence_s * fs)))
+    hold_low_n = max(0, int(round(hold_low_s * fs)))
+
+    # Equivalent to np.convolve(binary, ones(win_n), mode="same"), but O(n)
+    # instead of O(n * win_n). int32 is sufficient because count <= win_n.
+    left_pad = win_n // 2
+    right_pad = win_n - 1 - left_pad
+    padded = np.pad(binary.astype(np.uint8, copy=False), (left_pad, right_pad))
+    cumulative = np.empty(padded.size + 1, dtype=np.int32)
+    cumulative[0] = 0
+    np.cumsum(padded, dtype=np.int32, out=cumulative[1:])
+    count = cumulative[win_n:] - cumulative[:-win_n]
+    active = count >= min_ones_in_win
+
+    starts = np.flatnonzero(active & ~np.r_[False, active[:-1]])
+    ends = np.flatnonzero(~active & np.r_[False, active[:-1]])
+    if active[-1]:
+        ends = np.r_[ends, active.size]
+
+    rise_samples = []
+    last_end_idx = -10**18
+    for start, end in zip(starts, ends):
+        # Preserve the previous detector's hold-low plus minimum-silence logic.
+        if start - last_end_idx < min_silence_n:
+            continue
+        first_one_pos = np.searchsorted(one_idx, start)
+        if first_one_pos >= one_idx.size:
+            continue
+        rise_samples.append(one_idx[first_one_pos])
+        last_end_idx = end + hold_low_n
+
+    return np.asarray(rise_samples, dtype=float) / fs
+
+
+def load_sync_line(cbin_path, sync_line=6, chunk_duration_s=100.0):
+    """Load one decoded digital sync line from a SpikeGLX file, in chunks."""
+    cbin_path = Path(cbin_path)
+    with spikeglx.Reader(cbin_path) as reader:
+        if reader.nsync < 1:
+            raise ValueError(f"No sync channel declared in {cbin_path}")
+        if not 0 <= sync_line < 16:
+            raise ValueError(f"sync_line must be between 0 and 15, got {sync_line}")
+
+        fs = float(reader.fs)
+        n_samples = int(reader.ns)
+        chunk_size = max(1, int(round(chunk_duration_s * fs)))
+        sync = np.empty(n_samples, dtype=bool)
+
+        for start in range(0, n_samples, chunk_size):
+            end = min(start + chunk_size, n_samples)
+            decoded = reader.read_sync_digital(slice(start, end))
+            if sync_line >= decoded.shape[1]:
+                raise ValueError(
+                    f"Sync line {sync_line} is unavailable in {cbin_path}; "
+                    f"decoded shape is {decoded.shape}"
+                )
+            sync[start:end] = decoded[:, sync_line].astype(bool, copy=False)
+
+    return sync, fs
+
+
+def correlate_full(x, y):
+    return correlate(x, y, mode="full", method="fft")
+
+
+def fit_linear(x, y):
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if x.size != y.size or x.size < 2:
+        raise ValueError("At least two paired timestamps are required")
+    x_centered = x - x.mean()
+    denominator = np.sum(x_centered * x_centered)
+    if denominator == 0:
+        raise ValueError("Cannot fit alignment from identical ephys timestamps")
+    a = np.sum(x_centered * (y - y.mean())) / denominator
+    b = y.mean() - a * x.mean()
+    return float(a), float(b)
+
+
+def nearest_indices(reference, query):
+    """Return the index of the closest sorted reference value for each query."""
+    reference = np.asarray(reference, dtype=float)
+    query = np.asarray(query, dtype=float)
+    if reference.size == 0:
+        raise ValueError("reference timestamps are empty")
+
+    right = np.searchsorted(reference, query, side="left")
+    right = np.clip(right, 0, reference.size - 1)
+    left = np.clip(right - 1, 0, reference.size - 1)
+    choose_left = np.abs(query - reference[left]) <= np.abs(reference[right] - query)
+    return np.where(choose_left, left, right)
+
+
+def match_events_one_to_one(ephys_events, behavior_events, shift_s, max_diff_s):
+    """Mutual-nearest timestamp matching; each event can be used at most once."""
+    ephys_events = np.asarray(ephys_events, dtype=float)
+    behavior_events = np.asarray(behavior_events, dtype=float)
+    shifted_ephys = ephys_events + shift_s
+
+    behavior_to_ephys = nearest_indices(shifted_ephys, behavior_events)
+    ephys_to_behavior = nearest_indices(behavior_events, shifted_ephys)
+    behavior_indices = np.arange(behavior_events.size)
+    mutual = ephys_to_behavior[behavior_to_ephys] == behavior_indices
+    close = np.abs(shifted_ephys[behavior_to_ephys] - behavior_events) <= max_diff_s
+    behavior_indices = behavior_indices[mutual & close]
+    ephys_indices = behavior_to_ephys[mutual & close]
+
+    order = np.argsort(ephys_indices)
+    return ephys_indices[order], behavior_indices[order]
+
+
+def robust_affine_fit(
+    x,
+    y,
+    outlier_sigma=4.0,
+    min_residual_tolerance_s=0.1,
+    max_iterations=10,
+):
+    """Fit y = a*x + b while iteratively rejecting residual outliers."""
+    x = np.asarray(x, dtype=float)
+    y = np.asarray(y, dtype=float)
+    if x.size != y.size or x.size < 3:
+        raise ValueError("At least three paired timestamps are required")
+
+    inliers = np.ones(x.size, dtype=bool)
+    for _ in range(max_iterations):
+        a, b = fit_linear(x[inliers], y[inliers])
+        residuals = y - (a * x + b)
+        center = np.median(residuals[inliers])
+        mad = np.median(np.abs(residuals[inliers] - center))
+        robust_sigma = 1.4826 * mad
+        limit = max(float(min_residual_tolerance_s), float(outlier_sigma) * robust_sigma)
+        updated = inliers & (np.abs(residuals - center) <= limit)
+        if updated.sum() < 3:
+            raise ValueError("Robust alignment rejected too many event pairs")
+        if np.array_equal(updated, inliers):
+            break
+        inliers = updated
+
+    a, b = fit_linear(x[inliers], y[inliers])
+    residuals = y - (a * x + b)
+    return a, b, residuals, inliers
+
+
+def compute_and_save_alignment(
+    sess: dict,
+    db_path,
+    sync_line: int = 6,
+    sync_chunk_duration_s: float = 100.0,
+    coarse_bin_size: float = 0.1,
+    fine_match_max_diff_s: float = 1.0,
+    outlier_sigma: float = 4.0,
+    min_residual_tolerance_s: float = 0.1,
+    min_match_fraction: float = 0.8,
+    max_median_abs_residual_s: float = 0.1,
+    max_p95_abs_residual_s: float = 0.2,
+    fail_on_qc: bool = True,
+) -> dict:
+    """
+    Compute behavior/ephys alignment from LF sync channel and save one file per probe:
+    shift/probe00/alignment_affine.json
+    """
+    session_name = sess["session_name"]
+    mouse_ephys = sess["mouse"]
+    date = sess["date"]
+    base_folder = Path(sess["base_folder"])
+
+    print(f"\nAlignment: {session_name}")
+
+    date_str = f"{date[:4]}-{date[5:7]}-{date[8:10]}"
+    db_path = Path(db_path)
+
+    if not db_path.exists():
+        raise FileNotFoundError(f"Behavior DB not found: {db_path}")
+
+    df = pd.read_feather(db_path)
+    row = df[(df["Mouse_ID"] == mouse_ephys) & (df["Date"] == date_str)]
+
+    if len(row) == 0:
+        raise ValueError(f"No behavior entry found for {mouse_ephys} / {date_str}")
+
+    row = row.iloc[0]
+
+    bout_starts = np.asarray(row["Bout Start Times"], dtype=float)
+    if len(bout_starts) == 0:
+        raise ValueError("No bout start times found in behavior DB")
+
+    lick_rewarded = flatten_array_of_arrays(row["Times Rewarded Licks"])
+    lick_nonrewarded = flatten_array_of_arrays(row["Times Non Rewarded Licks"])
+    lick_invalid = flatten_array_of_arrays(row["Times Invalid Licks"])
+
+    lick_arrays = [lick_rewarded, lick_nonrewarded, lick_invalid]
+    lick_arrays = [x for x in lick_arrays if len(x) > 0]
+
+    if len(lick_arrays) > 0:
+        lick_times = np.sort(np.concatenate(lick_arrays))
+    else:
+        lick_times = np.array([], dtype=float)
+
+    sess["behavior"] = {
+        "bout_starts": bout_starts,
+        "lick_rewarded": lick_rewarded,
+        "lick_nonrewarded": lick_nonrewarded,
+        "lick_invalid": lick_invalid,
+        "lick_times": lick_times,
+        "date_str": date_str,
+    }
+
+    print(f"  behavior bouts: {len(bout_starts)}")
+
+    alignment_results = {}
+
+    for probe, P in sess["probes"].items():
+        tag = f"{session_name} | {probe}"
+        rec_folder = Path(P["rec_folder"])
+
+        lf_candidates = sorted(rec_folder.glob("*.lf.cbin"))
+        ap_candidates = sorted(rec_folder.glob("*.ap.cbin"))
+
+        if len(lf_candidates) == 0:
+            raise FileNotFoundError(f"[{tag}] No LF cbin file found in {rec_folder}")
+        if len(ap_candidates) == 0:
+            raise FileNotFoundError(f"[{tag}] No AP cbin file found in {rec_folder}")
+
+        lf_cbin_path = lf_candidates[0]
+        ap_cbin_path = ap_candidates[0]
+
+        print(f"[{tag}] loading LF sync from {lf_cbin_path.name}")
+
+        sync, fs_lf = load_sync_line(
+            lf_cbin_path,
+            sync_line=sync_line,
+            chunk_duration_s=sync_chunk_duration_s,
+        )
+        ts_events = detect_sync_events(sync, fs_lf)
+
+        print(f"[{tag}] sync events detected: {len(ts_events)}")
+
+        if len(ts_events) == 0:
+            raise ValueError(f"[{tag}] No sync events detected on LF sync channel")
+
+        tmax = int(np.ceil(max(bout_starts[-1], ts_events[-1]) / coarse_bin_size)) + 1
+
+        v_beh = np.zeros(tmax, dtype=float)
+        v_eph = np.zeros(tmax, dtype=float)
+
+        beh_idx = (bout_starts / coarse_bin_size).astype(int)
+        eph_idx = (ts_events / coarse_bin_size).astype(int)
+
+        beh_idx = beh_idx[(beh_idx >= 0) & (beh_idx < tmax)]
+        eph_idx = eph_idx[(eph_idx >= 0) & (eph_idx < tmax)]
+
+        v_beh[beh_idx] = 1
+        v_eph[eph_idx] = 1
+
+        xcorr = correlate_full(v_beh, v_eph)
+        lags = np.arange(-len(v_eph) + 1, len(v_beh))
+        best_lag = lags[np.argmax(xcorr)] * coarse_bin_size
+
+        ephys_indices, behavior_indices = match_events_one_to_one(
+            ts_events,
+            bout_starts,
+            shift_s=best_lag,
+            max_diff_s=fine_match_max_diff_s,
+        )
+        paired_x_all = ts_events[ephys_indices]
+        paired_y_all = bout_starts[behavior_indices]
+
+        if len(paired_x_all) < 3:
+            raise ValueError(f"[{tag}] Not enough matched events for fine alignment")
+
+        a, b, residuals_all, inliers = robust_affine_fit(
+            paired_x_all,
+            paired_y_all,
+            outlier_sigma=outlier_sigma,
+            min_residual_tolerance_s=min_residual_tolerance_s,
+        )
+        paired_x = paired_x_all[inliers]
+        paired_y = paired_y_all[inliers]
+        residuals = residuals_all[inliers]
+        rejected_count = int((~inliers).sum())
+
+        abs_residuals = np.abs(residuals)
+        residual_median_s = float(np.median(abs_residuals))
+        residual_p95_s = float(np.percentile(abs_residuals, 95))
+        residual_max_s = float(np.max(abs_residuals))
+        match_denominator = min(len(ts_events), len(bout_starts))
+        match_fraction = float(len(paired_x) / match_denominator)
+        qc_reasons = []
+        if match_fraction < min_match_fraction:
+            qc_reasons.append(
+                f"match_fraction={match_fraction:.3f} < {min_match_fraction:.3f}"
+            )
+        if residual_median_s > max_median_abs_residual_s:
+            qc_reasons.append(
+                f"median_abs_residual_s={residual_median_s:.6f} "
+                f"> {max_median_abs_residual_s:.6f}"
+            )
+        if residual_p95_s > max_p95_abs_residual_s:
+            qc_reasons.append(
+                f"p95_abs_residual_s={residual_p95_s:.6f} "
+                f"> {max_p95_abs_residual_s:.6f}"
+            )
+        qc_pass = len(qc_reasons) == 0
+
+        print(
+            f"[{tag}] ALIGNMENT {'PASS' if qc_pass else 'FAIL'} | "
+            f"matches={len(paired_x)}/{match_denominator} "
+            f"({match_fraction:.1%}) | median={residual_median_s * 1e3:.3f} ms | "
+            f"p95={residual_p95_s * 1e3:.3f} ms | "
+            f"drift={(a - 1.0) * 1e6:+.2f} ppm"
+        )
+        if qc_reasons:
+            print(f"[{tag}] QC reasons: {'; '.join(qc_reasons)}")
+
+        probe_shift_folder = base_folder / "shift" / probe
+        probe_shift_folder.mkdir(parents=True, exist_ok=True)
+
+        alignment_path = probe_shift_folder / "alignment_affine.json"
+        alignment_data = {
+            "session_name": session_name,
+            "mouse": mouse_ephys,
+            "date": date,
+            "probe": probe,
+            "a": float(a),
+            "b": float(b),
+            "drift_ppm": float((a - 1.0) * 1e6),
+            "n_ephys_events": int(len(ts_events)),
+            "n_behavior_events": int(len(bout_starts)),
+            "n_candidate_matches": int(len(paired_x_all)),
+            "n_matched_events": int(len(paired_x)),
+            "n_rejected_matches": rejected_count,
+            "match_fraction": match_fraction,
+            "coarse_shift_s": float(best_lag),
+            "residual_median_abs_s": residual_median_s,
+            "residual_p95_abs_s": residual_p95_s,
+            "residual_max_abs_s": residual_max_s,
+            "qc_pass": qc_pass,
+            "qc_reasons": qc_reasons,
+            "sync_line": int(sync_line),
+            "lf_cbin_file": str(lf_cbin_path),
+            "ap_cbin_file": str(ap_cbin_path),
+            "fs_lf": float(fs_lf),
+        }
+
+        temporary_alignment_path = alignment_path.with_suffix(".json.tmp")
+        with open(temporary_alignment_path, "w", encoding="utf-8") as f:
+            json.dump(alignment_data, f, indent=2)
+        temporary_alignment_path.replace(alignment_path)
+
+        alignment_results[probe] = {
+            "a": float(a),
+            "b": float(b),
+            "n_matched_events": int(len(paired_x)),
+            "coarse_shift_s": float(best_lag),
+            "qc_pass": qc_pass,
+            "residual_p95_abs_s": residual_p95_s,
+            "alignment_path": str(alignment_path),
+        }
+
+        if not qc_pass and fail_on_qc:
+            raise ValueError(f"[{tag}] Alignment QC failed: {'; '.join(qc_reasons)}")
+
+    sess["alignment"] = alignment_results
+    return sess

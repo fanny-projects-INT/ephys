@@ -43,36 +43,46 @@ from pathlib import Path
 DATA_ROOT = Path(r"F:\Data_Mice_IBL")
 DB_PATH = Path(r"F:\Data_Mice_IBL\full_db_all_rigs.feather")
 
+SESSIONS_BY_MOUSE = {
+    "VF087": ["2026_07_10", "2026_07_11"],
+    "VF088": ["2026_07_12"],
+}
+SESSION_LIST = [
+    f"{mouse_id}_{session_date}"
+    for mouse_id, session_dates in SESSIONS_BY_MOUSE.items()
+    for session_date in session_dates
+]
+
 Optional parameters:
 
 KS_PARAMS = {...}
-COMPRESS_KEEP_ORIGINAL = True
+COMPRESS_KEEP_ORIGINAL = False
 KS_REMOVE_EXISTING_FOLDER = True
 
-ANALYZER_N_JOBS = 8
+ANALYZER_N_JOBS = 2
 ANALYZER_CHUNK_DURATION = "1s"
 
-EXPORT_N_JOBS = 8
+EXPORT_N_JOBS = 2
 EXPORT_CHUNK_DURATION = "1s"
 
 ---
 
 ## Data structure
 
-Only the Rec/ folder is required at the beginning. All other folders are created automatically.
+Only the rec/ folder is required at the beginning. All other folders are created automatically.
 
 ```
 DATA_ROOT/
 └── Mouse_ID/
     └── YYYY_MM_DD/
-        ├── Rec/
+        ├── rec/
         │   └── probe00/
         │       ├── *.ap.bin / *.ap.cbin
         │       ├── *.lf.bin / *.lf.cbin
         │       ├── *.ap.meta
         │       └── *.lf.meta
         │
-        ├── KS/
+        ├── ks/
         │   └── probe00/
         ├── sorting_analyzer/
         │   └── probe00/
@@ -80,21 +90,21 @@ DATA_ROOT/
         │   └── probe00/
         ├── alf/
         │   └── probe00/
-        ├── shift.txt
-        └── alignment_affine.json
+        └── shift/
+            └── probe00/
+                └── alignment_affine.json
 ```
 
 ---
 
 ## Folder description
 
-Rec: raw or compressed SpikeGLX recordings  
-KS: Kilosort4 outputs  
+rec: raw or compressed SpikeGLX recordings  
+ks: Kilosort4 outputs  
 sorting_analyzer: SpikeInterface analyzer outputs  
 bombcell: Bombcell QC outputs  
 alf: exported ALF files for IBL GUI  
-shift.txt: alignment offset (b)  
-alignment_affine.json: full affine transform (a, b)
+alignment_affine.json: full affine transform (a, b), residual metrics and QC status
 
 ---
 
@@ -117,15 +127,32 @@ Behavior and ephys must use the same Mouse_ID.
 
 ## Usage
 
-Edit main.py:
+Select the mice and dates in `config.py`:
 
-SESSION_LIST = [
-    "VF074_2026_03_24",
-]
+SESSIONS_BY_MOUSE = {
+    "VF087": ["2026_07_10", "2026_07_11"],
+    "VF088": ["2026_07_12"],
+}
 
 Run:
 
-python main.py
+python ephys_pipeline.py
+
+Recompute alignment only (without rerunning preprocessing or Kilosort):
+
+python ephys_pipeline.py --alignment-only
+
+Rebuild analyzers from existing Kilosort outputs:
+
+python ephys_pipeline.py --analyzer-only
+
+Complete missing IBL metrics and export existing analyzers only:
+
+python ephys_pipeline.py --export-only
+
+Restrict any mode to one configured session and/or probe:
+
+python ephys_pipeline.py --export-only --session VF087_2026_07_15 --probe probe00
 
 ---
 
@@ -138,7 +165,7 @@ load_recordings
 → Load AP recordings  
 
 preprocess_recordings  
-→ Phase shift, bandpass (300–6000 Hz), bad channel detection, interpolation, common referencing  
+→ Phase shift, bad channel detection, bandpass (300–6000 Hz), interpolation, common referencing  
 
 run_kilosort4  
 → Run spike sorting  
@@ -154,7 +181,8 @@ export_alf
 
 compute_and_save_alignment  
 → Compute alignment between behavior and ephys using LF sync channel  
-→ Saves shift.txt and alignment_affine.json  
+→ Robust one-to-one matching, affine fit and residual QC  
+→ Prints a compact QC summary and saves alignment_affine.json  
 
 ---
 

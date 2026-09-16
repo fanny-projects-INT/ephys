@@ -8,8 +8,12 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from scipy.ndimage import gaussian_filter1d
+from scipy.stats import gaussian_kde
 from matplotlib.collections import LineCollection
 from matplotlib.colors import Normalize
+from sklearn.decomposition import PCA
+from sklearn.preprocessing import StandardScaler
+from sklearn.svm import LinearSVC
 
 
 # ==========================================================
@@ -24,6 +28,738 @@ def flatten_array_of_arrays(arr):
         elif pd.notna(x):
             out.append(float(x))
     return np.array(out, dtype=float)
+
+
+def bootstrap_mean_ci(values, rng, n_bootstraps=2000):
+    """Bootstrap 95% confidence interval for a sample mean."""
+    values = np.asarray(values, dtype=float)
+    means = np.empty(n_bootstraps, dtype=float)
+    for i in range(n_bootstraps):
+        means[i] = rng.choice(values, size=len(values), replace=True).mean()
+    return np.percentile(means, [2.5, 97.5])
+
+
+def regional_lick_movements(
+    spike_times_ephys,
+    spike_cluster_ids,
+    region_unit_ids,
+    selected_bouts,
+    affine_a,
+    affine_b,
+    bin_s=0.1,
+    smooth_sigma=3.0,
+    svm_c=1.0,
+    n_bootstraps=2000,
+):
+    """Measure lick-to-next-lick movement toward a regional SVM separator."""
+    region_unit_ids = np.asarray(region_unit_ids, dtype=int)
+    mask = np.isin(spike_cluster_ids, region_unit_ids)
+    times = (affine_a * np.asarray(spike_times_ephys[mask], dtype=float) + affine_b).astype(np.float32)
+    clusters = np.asarray(spike_cluster_ids[mask], dtype=np.int32)
+    if len(times) == 0:
+        raise ValueError("No spikes found for the requested region")
+
+    edges = np.arange(
+        min(b["first_lick"] for b in selected_bouts) - 1.0,
+        max(b["last_lick"] for b in selected_bouts) + 1.0 + bin_s,
+        bin_s,
+    )
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    units = np.unique(clusters)
+    population = np.zeros((len(centers), len(units)), dtype=np.float32)
+    for j, unit_id in enumerate(units):
+        counts, _ = np.histogram(times[clusters == unit_id], bins=edges)
+        population[:, j] = gaussian_filter1d(counts / bin_s, sigma=smooth_sigma)
+
+    bout_mask = np.zeros(len(centers), dtype=bool)
+    for bout in selected_bouts:
+        i0 = np.argmin(np.abs(centers - bout["first_lick"]))
+        i1 = np.argmin(np.abs(centers - bout["last_lick"]))
+        i0, i1 = sorted((i0, i1))
+        bout_mask[i0:i1 + 1] = True
+
+    scaler = StandardScaler()
+    scaled_bouts = scaler.fit_transform(population[bout_mask])
+    lookup = np.full(len(centers), -1, dtype=int)
+    lookup[np.flatnonzero(bout_mask)] = np.arange(len(scaled_bouts))
+    last_points, green_points, red_points = [], [], []
+    trajectory_records = []
+    for bout in selected_bouts:
+        i0 = np.argmin(np.abs(centers - bout["first_lick"]))
+        i1 = np.argmin(np.abs(centers - bout["last_lick"]))
+        i0, i1 = sorted((i0, i1))
+        trajectory_idx = lookup[np.arange(i0, i1 + 1)]
+        trajectory_idx = trajectory_idx[trajectory_idx >= 0]
+        trajectory_path = scaled_bouts[trajectory_idx] if len(trajectory_idx) >= 2 else None
+        trajectory_green = []
+        trajectory_red = []
+        last_idx = lookup[np.argmin(np.abs(centers - bout["last_lick"]))]
+        if last_idx >= 0:
+            last_points.append(scaled_bouts[last_idx])
+        for lick in bout["rewarded"]:
+            idx = lookup[np.argmin(np.abs(centers - lick))]
+            if idx >= 0:
+                green_points.append(scaled_bouts[idx])
+                trajectory_green.append(scaled_bouts[idx])
+        for lick in bout["nonrewarded"]:
+            idx = lookup[np.argmin(np.abs(centers - lick))]
+            if idx >= 0:
+                red_points.append(scaled_bouts[idx])
+                trajectory_red.append(scaled_bouts[idx])
+        if trajectory_path is not None:
+            trajectory_records.append({
+                "path": trajectory_path,
+                "green": np.asarray(trajectory_green),
+                "red": np.asarray(trajectory_red),
+            })
+
+    last_points = np.asarray(last_points)
+    green_points = np.asarray(green_points)
+    red_points = np.asarray(red_points)
+    other_points = np.vstack([red_points, green_points])
+    X = np.vstack([last_points, other_points])
+    y = np.r_[np.ones(len(last_points), dtype=int), np.zeros(len(other_points), dtype=int)]
+    svm = LinearSVC(C=svm_c, class_weight="balanced", max_iter=20000).fit(X, y)
+    normal = svm.coef_[0] / np.linalg.norm(svm.coef_[0])
+    boundary = -svm.intercept_[0] / np.linalg.norm(svm.coef_[0])
+    scaled_all = scaler.transform(population)
+    normal_coordinate = scaled_all @ normal
+    distance = np.abs(normal_coordinate - boundary)
+
+    pca = PCA(n_components=min(3, scaled_bouts.shape[1])).fit(scaled_bouts)
+    tangent = None
+    for component in pca.components_:
+        candidate = component - np.dot(component, normal) * normal
+        if np.linalg.norm(candidate) > 1e-12:
+            tangent = candidate / np.linalg.norm(candidate)
+            break
+    if tangent is None:
+        raise ValueError("Could not construct the visual axis")
+    visual_coordinate = scaled_all @ tangent
+    project = lambda points: np.column_stack([points @ tangent, points @ normal])
+    svm_view = {
+        "green": project(green_points),
+        "red": project(red_points),
+        "blue": project(last_points),
+        "trajectories": [
+            {
+                "path": project(record["path"]),
+                "green": project(record["green"]) if len(record["green"]) else np.empty((0, 2)),
+                "red": project(record["red"]) if len(record["red"]) else np.empty((0, 2)),
+            }
+            for record in trajectory_records
+        ],
+        "boundary": boundary,
+        "margin": 1.0 / np.linalg.norm(svm.coef_[0]),
+    }
+
+    # Lick-aligned distance traces. A short window limits contamination from
+    # neighboring licks. The group pre-lick mean becomes 0% change.
+    relative_time = np.arange(-0.5, 0.6 + 0.5 * bin_s, bin_s)
+    pre_mask = (relative_time >= -0.5) & (relative_time <= -0.1)
+    distance_traces = {"Rewarded": [], "Non-rewarded": []}
+    for bout in selected_bouts:
+        for group, event_times in (
+            ("Rewarded", bout["rewarded"]),
+            ("Non-rewarded", bout["nonrewarded"]),
+        ):
+            for lick in event_times:
+                lick = float(lick)
+                sample_times = lick + relative_time
+                if sample_times[0] < centers[0] or sample_times[-1] > centers[-1]:
+                    continue
+                trace = np.interp(sample_times, centers, distance)
+                distance_traces[group].append(trace)
+    for group, traces in distance_traces.items():
+        traces = np.asarray(traces, dtype=float)
+        baseline = traces[:, pre_mask].mean()
+        if not np.isfinite(baseline) or baseline <= 1e-12:
+            raise ValueError(f"Invalid pre-lick distance baseline for {group}")
+        distance_traces[group] = 100.0 * (traces - baseline) / baseline
+    distance_traces["time"] = relative_time
+
+    lick_accumulation = {}
+    for group, lick_key in (("Rewarded", "rewarded"),
+                            ("Non-rewarded", "nonrewarded")):
+        accumulation_rows = []
+        for bout_number, bout in enumerate(selected_bouts):
+            cumulative_count = 0
+            licks = np.asarray(bout["all_licks"], dtype=float)
+            for lick_index, lick in enumerate(licks, start=1):
+                if not np.any(np.isclose(lick, bout[lick_key])):
+                    continue
+                cumulative_count += 1
+                if np.isclose(lick, bout["last_lick"]):
+                    continue
+                accumulation_rows.append({
+                    "bout": bout_number,
+                    "cumulative_count": cumulative_count,
+                    "lick_index": lick_index,
+                    "elapsed_s": float(lick - licks[0]),
+                    "distance": float(np.interp(lick, centers, distance)),
+                })
+        lick_accumulation[group] = pd.DataFrame(accumulation_rows)
+
+    # Every classified lick-to-next-lick transition, indexed by the current
+    # streak of consecutive non-rewarded licks. Rewarded licks reset it to 0.
+    consecutive_rows = []
+    for bout_number, bout in enumerate(selected_bouts):
+        failure_streak = 0
+        licks = np.asarray(bout["all_licks"], dtype=float)
+        for lick_index, (lick, next_lick) in enumerate(zip(licks[:-1], licks[1:])):
+            if np.any(np.isclose(lick, bout["rewarded"])):
+                failure_streak = 0
+            elif np.any(np.isclose(lick, bout["nonrewarded"])):
+                failure_streak += 1
+            else:
+                # Invalid licks have no success/failure status. They are not
+                # measured and do not reset the current failure streak.
+                continue
+            current_position = np.interp(lick, centers, normal_coordinate)
+            next_position = np.interp(next_lick, centers, normal_coordinate)
+            consecutive_rows.append({
+                "bout": bout_number,
+                "consecutive_failures": failure_streak,
+                "licks_since_start": lick_index,
+                # LinearSVC class 1 is the blue last-lick class, so increasing
+                # normal coordinate always means movement toward that side.
+                "signed_progress": float(next_position - current_position),
+            })
+    consecutive_failure_transitions = pd.DataFrame(consecutive_rows)
+
+    # Same transition-wise signed progress, indexed by the total number of
+    # rewarded licks observed since the beginning of the bout.
+    total_reward_rows = []
+    for bout_number, bout in enumerate(selected_bouts):
+        total_rewards = 0
+        licks = np.asarray(bout["all_licks"], dtype=float)
+        for lick, next_lick in zip(licks[:-1], licks[1:]):
+            if np.any(np.isclose(lick, bout["rewarded"])):
+                total_rewards += 1
+            elif not np.any(np.isclose(lick, bout["nonrewarded"])):
+                # Invalid current licks are not measured, but rewards already
+                # accumulated earlier in the bout are retained.
+                continue
+            current_position = np.interp(lick, centers, normal_coordinate)
+            next_position = np.interp(next_lick, centers, normal_coordinate)
+            total_reward_rows.append({
+                "bout": bout_number,
+                "total_rewards": total_rewards,
+                "signed_progress": float(next_position - current_position),
+            })
+    total_reward_transitions = pd.DataFrame(total_reward_rows)
+
+    # Outcome-independent reference: progress for every classified transition
+    # as a function of the current lick's zero-based position in the bout.
+    total_lick_rows = []
+    for bout_number, bout in enumerate(selected_bouts):
+        licks = np.asarray(bout["all_licks"], dtype=float)
+        for lick_index, (lick, next_lick) in enumerate(zip(licks[:-1], licks[1:])):
+            is_rewarded = np.any(np.isclose(lick, bout["rewarded"]))
+            is_nonrewarded = np.any(np.isclose(lick, bout["nonrewarded"]))
+            if not (is_rewarded or is_nonrewarded):
+                continue
+            current_position = np.interp(lick, centers, normal_coordinate)
+            next_position = np.interp(next_lick, centers, normal_coordinate)
+            total_lick_rows.append({
+                "bout": bout_number,
+                "licks_since_start": lick_index,
+                "signed_progress": float(next_position - current_position),
+            })
+    total_lick_transitions = pd.DataFrame(total_lick_rows)
+
+    movements = {"Rewarded": [], "Non-rewarded": []}
+    visual_movements = {"Rewarded": [], "Non-rewarded": []}
+    for bout in selected_bouts:
+        licks = np.asarray(bout["all_licks"], dtype=float)
+        for lick, next_lick in zip(licks[:-1], licks[1:]):
+            if np.any(np.isclose(lick, bout["rewarded"])):
+                group = "Rewarded"
+            elif np.any(np.isclose(lick, bout["nonrewarded"])):
+                group = "Non-rewarded"
+            else:
+                continue
+            d0 = np.interp(lick, centers, distance)
+            d1 = np.interp(next_lick, centers, distance)
+            movements[group].append(d0 - d1)
+            v0 = np.interp(lick, centers, visual_coordinate)
+            v1 = np.interp(next_lick, centers, visual_coordinate)
+            visual_movements[group].append(v1 - v0)
+
+    movements = {key: np.asarray(value) for key, value in movements.items()}
+    visual_movements = {key: np.asarray(value) for key, value in visual_movements.items()}
+    rng = np.random.default_rng(42)
+    rows = []
+    for group, values in movements.items():
+        low, high = bootstrap_mean_ci(values, rng, n_bootstraps)
+        rows.append({"event": group, "n": len(values), "mean": values.mean(),
+                     "ci95_low": low, "ci95_high": high})
+    return (movements, visual_movements, svm_view, distance_traces, lick_accumulation,
+            consecutive_failure_transitions, total_reward_transitions,
+            total_lick_transitions,
+            pd.DataFrame(rows), len(units), svm.score(X, y))
+
+
+def plot_m2_svm_2d(svm_view, n_units, svm_accuracy, n_trajectories=3):
+    """Plot M2 lick states and trajectories orthogonal to the full-space SVM."""
+    green, red, blue = svm_view["green"], svm_view["red"], svm_view["blue"]
+    all_points = np.vstack([green, red, blue])
+    x0, x1 = np.percentile(all_points[:, 0], [0.5, 99.5])
+    y0, y1 = np.percentile(all_points[:, 1], [0.5, 99.5])
+    xpad, ypad = 0.08 * (x1 - x0), 0.08 * (y1 - y0)
+    fig, ax = plt.subplots(figsize=(10, 8), facecolor="#071015")
+    ax.set_facecolor("#071015")
+    ax.scatter(red[:, 0], red[:, 1], s=10, color="#ff4a4a", alpha=0.55,
+               edgecolors="none", label=f"Non-rewarded ({len(red)})", rasterized=True)
+    ax.scatter(green[:, 0], green[:, 1], s=11, color="#3ee26f", alpha=0.60,
+               edgecolors="none", label=f"Rewarded ({len(green)})", rasterized=True)
+    ax.scatter(blue[:, 0], blue[:, 1], s=20, color="#3b6cff", alpha=0.50,
+               edgecolors="none", label=f"Last lick ({len(blue)})", rasterized=True)
+
+    rng = np.random.default_rng(42)
+    trajectories = svm_view["trajectories"]
+    if trajectories:
+        chosen = rng.choice(len(trajectories), size=min(n_trajectories, len(trajectories)), replace=False)
+        for k, idx in enumerate(chosen):
+            trajectory = trajectories[idx]
+            path = trajectory["path"]
+            ax.plot(path[:, 0], path[:, 1], color="#d7fff7",
+                    linewidth=3, alpha=0.8,
+                    label="Bout trajectories" if k == 0 else None, zorder=4)
+            if len(trajectory["green"]):
+                ax.scatter(
+                    trajectory["green"][:, 0], trajectory["green"][:, 1],
+                    s=75, color="#16A34A", edgecolor="white", linewidth=1.1,
+                    label="Rewarded licks on trajectories" if k == 0 else None,
+                    zorder=7,
+                )
+            if len(trajectory["red"]):
+                ax.scatter(
+                    trajectory["red"][:, 0], trajectory["red"][:, 1],
+                    s=75, color="#DC2626", edgecolor="white", linewidth=1.1,
+                    label="Non-rewarded licks on trajectories" if k == 0 else None,
+                    zorder=7,
+                )
+
+    boundary, margin = svm_view["boundary"], svm_view["margin"]
+    ax.axhline(boundary, color="#00f5ff", linewidth=2.8, linestyle="--",
+               label="SVM separator", zorder=5)
+    ax.axhline(boundary - margin, color="#58f7ff", linewidth=1.1, linestyle=":")
+    ax.axhline(boundary + margin, color="#58f7ff", linewidth=1.1, linestyle=":")
+    ax.set_xlim(x0 - xpad, x1 + xpad)
+    ax.set_ylim(y0 - ypad, y1 + ypad)
+    ax.set_xlabel("Axis inside SVM hyperplane", color="#d7e3ea")
+    ax.set_ylabel("SVM normal axis", color="#d7e3ea")
+    ax.set_title(f"M2 full-space SVM 2D view\n{n_units} units | SVM acc={svm_accuracy:.2f}",
+                 color="#edf7fb")
+    ax.tick_params(colors="#b8c7cf")
+    ax.grid(color="white", alpha=0.08)
+    legend = ax.legend(fontsize=9, facecolor="#08141b", edgecolor="#36505b")
+    for text in legend.get_texts():
+        text.set_color("#d7e3ea")
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_svm_1d(svm_view, n_units, svm_accuracy, region_name):
+    """Plot class densities along the axis normal to a regional SVM separator."""
+    groups = (
+        ("Rewarded", svm_view["green"][:, 1], "#16A34A"),
+        ("Non-rewarded", svm_view["red"][:, 1], "#DC2626"),
+        ("Last lick", svm_view["blue"][:, 1], "#2563EB"),
+    )
+    all_values = np.concatenate([values for _, values, _ in groups])
+    boundary = svm_view["boundary"]
+    margin = svm_view["margin"]
+    x_low, x_high = np.percentile(all_values, [0.5, 99.5])
+    x_low = min(x_low, boundary - margin)
+    x_high = max(x_high, boundary + margin)
+    padding = 0.12 * max(x_high - x_low, 1e-9)
+    x_grid = np.linspace(x_low - padding, x_high + padding, 500)
+
+    fig, ax = plt.subplots(figsize=(10, 5.8))
+    for label, values, color in groups:
+        density = gaussian_kde(values)(x_grid)
+        ax.plot(x_grid, density, color=color, linewidth=2.8,
+                label=f"{label} (n={len(values)})")
+        ax.fill_between(x_grid, 0, density, color=color, alpha=0.16)
+
+    ax.axvline(boundary, color="#0891B2", linestyle="--", linewidth=2.5,
+               label="SVM separator")
+    ax.axvline(boundary - margin, color="#22D3EE", linestyle=":",
+               linewidth=1.2, alpha=0.8)
+    ax.axvline(boundary + margin, color="#22D3EE", linestyle=":",
+               linewidth=1.2, alpha=0.8, label="SVM margins")
+    ax.set_xlim(x_grid[0], x_grid[-1])
+    ax.set_xlabel("Position perpendicular to SVM separator (standardized population units)")
+    ax.set_ylabel("Probability density")
+    ax.set_title(f"{region_name} SVM 1D projection\n{n_units} units | SVM acc={svm_accuracy:.2f}")
+    ax.grid(alpha=0.18)
+    ax.legend(fontsize=9)
+    plt.tight_layout()
+    plt.show()
+
+
+def analyze_lick_accumulation(region_results, max_count=10, n_bootstraps=1000):
+    """Analyze rewarded/non-rewarded accumulation for M2 and CP."""
+    fig, axes = plt.subplots(2, 2, figsize=(13, 10), sharex=True, sharey=True)
+    rng = np.random.default_rng(42)
+    for row, region in enumerate(("M2", "CP")):
+      for column, group in enumerate(("Rewarded", "Non-rewarded")):
+        ax = axes[row, column]
+        color = "#16A34A" if group == "Rewarded" else "#DC2626"
+        data = region_results[region]["lick_accumulation"][group].copy()
+        data = data[data["cumulative_count"] <= max_count]
+        if data.empty:
+            raise ValueError(f"No non-final {group} licks available for {region}")
+
+        # Express each bout relative to its first retained red lick.
+        first_distance = data.groupby("bout")["distance"].transform("first")
+        data["distance_change"] = data["distance"] - first_distance
+        grouped = data.groupby("cumulative_count")["distance_change"]
+        summary = grouped.agg(["mean", "count", "std"]).reset_index()
+        summary = summary[summary["count"] >= 10]
+        summary["ci95"] = 1.96 * summary["std"] / np.sqrt(summary["count"])
+        ax.plot(summary["cumulative_count"], summary["mean"], color=color,
+                marker="o", linewidth=2.5)
+        ax.fill_between(summary["cumulative_count"],
+                        summary["mean"] - summary["ci95"],
+                        summary["mean"] + summary["ci95"],
+                        color=color, alpha=0.2)
+
+        # Within-bout fixed-effect regression:
+        # distance ~ cumulative red + total lick index + elapsed time.
+        columns = ["distance", "cumulative_count", "lick_index", "elapsed_s"]
+        within = data[columns] - data.groupby("bout")[columns].transform("mean")
+        X = within[["cumulative_count", "lick_index", "elapsed_s"]].to_numpy(float)
+        y = within["distance"].to_numpy(float)
+        slope = np.linalg.lstsq(X, y, rcond=None)[0][0]
+
+        bout_ids = data["bout"].unique()
+        row_indices = {
+            bout_id: np.flatnonzero(data["bout"].to_numpy() == bout_id)
+            for bout_id in bout_ids
+        }
+        boot_slopes = []
+        for _ in range(n_bootstraps):
+            sampled = rng.choice(bout_ids, size=len(bout_ids), replace=True)
+            sampled_rows = np.concatenate([row_indices[bout_id] for bout_id in sampled])
+            boot_X = X[sampled_rows]
+            boot_y = y[sampled_rows]
+            if np.linalg.matrix_rank(boot_X) == boot_X.shape[1]:
+                boot_slopes.append(np.linalg.lstsq(boot_X, boot_y, rcond=None)[0][0])
+        ci_low, ci_high = np.percentile(boot_slopes, [2.5, 97.5])
+
+        ax.axhline(0, color="black", linestyle="--", linewidth=1.1)
+        ax.set_xlim(1, max_count)
+        ax.set_xticks(np.arange(1, max_count + 1))
+        ax.set_xlabel(f"Cumulative {group.lower()} lick number")
+        ax.set_title(f"{region} — {group}\ncontrolled slope={slope:.3f} [{ci_low:.3f}, {ci_high:.3f}]")
+        ax.grid(alpha=0.2)
+        print(f"{region} cumulative-{group.lower()} controlled slope: {slope:.4f} "
+              f"(bout-bootstrap 95% CI {ci_low:.4f}, {ci_high:.4f})")
+    axes[0, 0].set_ylabel("Distance change from first same-type lick\n(standardized units)")
+    axes[1, 0].set_ylabel("Distance change from first same-type lick\n(standardized units)")
+    fig.suptitle("Does accumulating licks approach the SVM separator?\n"
+                 "Negative change/slope = closer; first 10 licks; last licks excluded", fontsize=14)
+    plt.tight_layout()
+    plt.show()
+
+
+def analyze_m2_failure_residual(region_results, max_count=7):
+    """Estimate M2 failure-streak effect after matching the lick position."""
+    data = region_results["M2"]["consecutive_failure_transitions"].copy()
+    data = data[data["consecutive_failures"] <= max_count]
+
+    # Leave-one-bout-out reference at the exact same lick position. This avoids
+    # using a transition to construct its own expected value.
+    position_stats = data.groupby("licks_since_start")["signed_progress"].agg(
+        total="sum", count="count"
+    )
+    bout_position_stats = data.groupby(["bout", "licks_since_start"])["signed_progress"].agg(
+        bout_total="sum", bout_count="count"
+    )
+    data = data.join(position_stats, on="licks_since_start")
+    data = data.join(bout_position_stats, on=["bout", "licks_since_start"])
+    denominator = data["count"] - data["bout_count"]
+    valid_reference = denominator > 0
+    data = data[valid_reference].copy()
+    data["matched_reference"] = (
+        data["total"] - data["bout_total"]
+    ) / denominator[valid_reference]
+    data["failure_specific_progress"] = (
+        data["signed_progress"] - data["matched_reference"]
+    )
+
+    # One mean per bout and streak: bouts, rather than individual licks, are
+    # the independent observations used for the confidence interval.
+    bout_means = data.groupby(["bout", "consecutive_failures"]).agg(
+        observed=("signed_progress", "mean"),
+        reference=("matched_reference", "mean"),
+        effect=("failure_specific_progress", "mean"),
+    ).reset_index()
+    summary = bout_means.groupby("consecutive_failures").agg(
+        observed_mean=("observed", "mean"), observed_std=("observed", "std"),
+        reference_mean=("reference", "mean"), reference_std=("reference", "std"),
+        effect_mean=("effect", "mean"), effect_std=("effect", "std"),
+        count=("bout", "nunique"),
+    ).reindex(np.arange(max_count + 1))
+    for metric in ("observed", "reference", "effect"):
+        summary[f"{metric}_ci95"] = (
+            1.96 * summary[f"{metric}_std"] / np.sqrt(summary["count"])
+        )
+    valid = summary["count"].fillna(0) >= 10
+    x = summary.index.to_numpy()[valid]
+
+    fig, (ax_top, ax_bottom) = plt.subplots(
+        2, 1, figsize=(10.5, 9), sharex=True,
+        gridspec_kw={"height_ratios": [1.7, 1]}, facecolor="#F8FAFC",
+    )
+    for ax in (ax_top, ax_bottom):
+        ax.set_facecolor("#F8FAFC")
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.grid(axis="y", color="#94A3B8", alpha=0.22)
+
+    for metric, color, label, linestyle in (
+        ("observed", "#7C3AED", "Observed after consecutive failures", "-"),
+        ("reference", "#64748B", "Expected at the same lick position", "--"),
+    ):
+        mean = summary.loc[valid, f"{metric}_mean"].to_numpy()
+        ci = summary.loc[valid, f"{metric}_ci95"].to_numpy()
+        ax_top.plot(x, mean, color=color, linestyle=linestyle, marker="o",
+                    markersize=8, markeredgecolor="white", markeredgewidth=1.3,
+                    linewidth=3, label=label, zorder=4)
+        ax_top.fill_between(x, mean - ci, mean + ci, color=color,
+                            alpha=0.15, linewidth=0, zorder=2)
+    ax_top.axhline(0, color="#334155", linestyle=":", linewidth=1.1)
+    ax_top.set_ylabel("Progress toward last-lick side\n(standardized units)", fontsize=11)
+    ax_top.set_title("M2: observed progression versus position-matched expectation",
+                     fontsize=15, pad=12)
+    ax_top.legend(frameon=True, facecolor="white", edgecolor="#CBD5E1")
+
+    effect = summary.loc[valid, "effect_mean"].to_numpy()
+    effect_ci = summary.loc[valid, "effect_ci95"].to_numpy()
+    bar_colors = np.where(effect >= 0, "#16A34A", "#DC2626")
+    ax_bottom.bar(x, effect, color=bar_colors, alpha=0.78, width=0.68,
+                  edgecolor="white", linewidth=1.2, zorder=3)
+    ax_bottom.errorbar(x, effect, yerr=effect_ci, fmt="none", ecolor="#334155",
+                       elinewidth=1.8, capsize=5, zorder=4)
+    ax_bottom.axhline(0, color="#334155", linestyle="--", linewidth=1.3)
+    for count_x in x:
+        ax_bottom.annotate(
+            f"{int(summary.loc[count_x, 'count'])} bouts",
+            (count_x, summary.loc[count_x, "effect_mean"]),
+            xytext=(0, 8 if summary.loc[count_x, "effect_mean"] >= 0 else -13),
+            textcoords="offset points", ha="center", fontsize=8, color="#475569",
+        )
+    ax_bottom.set_xlim(-0.25, max_count + 0.25)
+    ax_bottom.set_xticks(np.arange(max_count + 1))
+    ax_bottom.set_xlabel("Consecutive failures before the next lick", fontsize=12)
+    ax_bottom.set_ylabel("Specific failure effect\n(observed − expected)", fontsize=11)
+    ax_bottom.set_title("Green = extra progress attributable to failures; red = less than expected",
+                        fontsize=11)
+    plt.tight_layout()
+    plt.show()
+    return data, summary
+
+
+def analyze_consecutive_failures(region_results, max_count=7):
+    """Plot signed lick-to-next-lick progress toward the last-lick SVM side."""
+    fig, ax = plt.subplots(figsize=(10.5, 7), facecolor="#F8FAFC")
+    ax.set_facecolor("#F8FAFC")
+    styles = {"M2": ("#7C3AED", "M2"),
+              "CP": ("#F97316", "CP")}
+
+    for region, (color, label) in styles.items():
+        data = region_results[region]["consecutive_failure_transitions"].copy()
+        data = data[data["consecutive_failures"] <= max_count]
+        summary = data.groupby("consecutive_failures")["signed_progress"].agg(
+            ["mean", "count", "std"]
+        ).reindex(np.arange(max_count + 1))
+        summary["ci95"] = 1.96 * summary["std"] / np.sqrt(summary["count"])
+        valid = summary["count"].fillna(0) >= 10
+        x = summary.index.to_numpy()[valid]
+        mean = summary.loc[valid, "mean"].to_numpy()
+        ci = summary.loc[valid, "ci95"].to_numpy()
+        ax.plot(x, mean, color=color, marker="o", markersize=8,
+                markeredgecolor="white", markeredgewidth=1.4,
+                linewidth=3.2, label=f"{label} — consecutive failures", zorder=4)
+        ax.fill_between(x, mean - ci, mean + ci, color=color,
+                        alpha=0.18, linewidth=0, zorder=2)
+        for count_x in x:
+            count = int(summary.loc[count_x, "count"])
+            ax.annotate(f"n={count}", (count_x, summary.loc[count_x, "mean"]),
+                        xytext=(0, 10), textcoords="offset points",
+                        ha="center", color=color, fontsize=8, alpha=0.85)
+
+        reference = region_results[region]["total_lick_transitions"].copy()
+        reference = reference[reference["licks_since_start"] <= max_count]
+        reference_summary = reference.groupby("licks_since_start")["signed_progress"].agg(
+            ["mean", "count"]
+        ).reindex(np.arange(max_count + 1))
+        reference_valid = reference_summary["count"].fillna(0) >= 10
+        ax.plot(
+            reference_summary.index.to_numpy()[reference_valid],
+            reference_summary.loc[reference_valid, "mean"].to_numpy(),
+            color=color, linestyle="--", linewidth=2.0, alpha=0.65,
+            label=f"{label} — lick number reference", zorder=3,
+        )
+
+    ax.axhline(0, color="#334155", linestyle="--", linewidth=1.3)
+    ax.set_xlim(-0.25, max_count + 0.25)
+    ax.set_xticks(np.arange(max_count + 1))
+    ax.set_xlabel("Consecutive failures before the next lick", fontsize=12)
+    ax.set_ylabel("Signed progress from current to next lick\n"
+                  "(standardized population units)", fontsize=12)
+    ax.set_title("Progress toward the last-lick side by consecutive-failure streak\n"
+                 "Dashed curves = reference by lick number since bout start",
+                 fontsize=15, pad=14)
+    ax.grid(axis="y", color="#94A3B8", alpha=0.22)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend(frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=10)
+    plt.tight_layout()
+    plt.show()
+
+
+def analyze_total_rewards(region_results, max_count=7):
+    """Plot signed lick-to-next-lick progress by total rewards in the bout."""
+    fig, ax = plt.subplots(figsize=(10.5, 7), facecolor="#F8FAFC")
+    ax.set_facecolor("#F8FAFC")
+    styles = {"M2": ("#7C3AED", "M2"), "CP": ("#F97316", "CP")}
+
+    for region, (color, label) in styles.items():
+        data = region_results[region]["total_reward_transitions"].copy()
+        data = data[data["total_rewards"] <= max_count]
+        summary = data.groupby("total_rewards")["signed_progress"].agg(
+            ["mean", "count", "std"]
+        ).reindex(np.arange(max_count + 1))
+        summary["ci95"] = 1.96 * summary["std"] / np.sqrt(summary["count"])
+        valid = summary["count"].fillna(0) >= 10
+        x = summary.index.to_numpy()[valid]
+        mean = summary.loc[valid, "mean"].to_numpy()
+        ci = summary.loc[valid, "ci95"].to_numpy()
+        ax.plot(x, mean, color=color, marker="o", markersize=8,
+                markeredgecolor="white", markeredgewidth=1.4,
+                linewidth=3.2, label=label, zorder=4)
+        ax.fill_between(x, mean - ci, mean + ci, color=color,
+                        alpha=0.18, linewidth=0, zorder=2)
+        for count_x in x:
+            ax.annotate(f"n={int(summary.loc[count_x, 'count'])}",
+                        (count_x, summary.loc[count_x, "mean"]),
+                        xytext=(0, 10), textcoords="offset points",
+                        ha="center", color=color, fontsize=8, alpha=0.85)
+
+    ax.axhline(0, color="#334155", linestyle="--", linewidth=1.3)
+    ax.set_xlim(-0.25, max_count + 0.25)
+    ax.set_xticks(np.arange(max_count + 1))
+    ax.set_xlabel("Total rewarded licks since bout start", fontsize=12)
+    ax.set_ylabel("Signed progress from current to next lick\n"
+                  "(standardized population units)", fontsize=12)
+    ax.set_title("Progress toward the last-lick side by accumulated rewards\n"
+                 "Positive = toward blue last-lick state | negative = opposite direction",
+                 fontsize=15, pad=14)
+    ax.grid(axis="y", color="#94A3B8", alpha=0.22)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend(frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=10)
+    plt.tight_layout()
+    plt.show()
+
+
+def analyze_red_m2_vs_rest(region_results, max_count=7, n_bootstraps=1000):
+    """Overlay non-rewarded accumulation for M2 and all QC units outside M2."""
+    fig, ax = plt.subplots(figsize=(10.5, 7), facecolor="#F8FAFC")
+    ax.set_facecolor("#F8FAFC")
+    rng = np.random.default_rng(42)
+    styles = {"M2": ("#7C3AED", "M2"),
+              "Rest": ("#F97316", "All QC units outside M2")}
+
+    for region, (color, region_label) in styles.items():
+        data = region_results[region]["lick_accumulation"]["Non-rewarded"].copy()
+        data = data[data["cumulative_count"] <= max_count]
+        if data.empty:
+            raise ValueError(f"No non-final non-rewarded licks for {region}")
+        first_distance = data.groupby("bout")["distance"].transform("first")
+        data["distance_change"] = data["distance"] - first_distance
+        summary = data.groupby("cumulative_count")["distance_change"].agg(
+            ["mean", "count", "std"]
+        ).reset_index()
+        summary = summary[summary["count"] >= 10]
+        summary["ci95"] = 1.96 * summary["std"] / np.sqrt(summary["count"])
+
+        columns = ["distance", "cumulative_count", "lick_index", "elapsed_s"]
+        within = data[columns] - data.groupby("bout")[columns].transform("mean")
+        X = within[["cumulative_count", "lick_index", "elapsed_s"]].to_numpy(float)
+        y = within["distance"].to_numpy(float)
+        slope = np.linalg.lstsq(X, y, rcond=None)[0][0]
+        bout_ids = data["bout"].unique()
+        row_indices = {bout_id: np.flatnonzero(data["bout"].to_numpy() == bout_id)
+                       for bout_id in bout_ids}
+        boot_slopes = []
+        for _ in range(n_bootstraps):
+            sampled = rng.choice(bout_ids, size=len(bout_ids), replace=True)
+            sampled_rows = np.concatenate([row_indices[bout_id] for bout_id in sampled])
+            boot_X, boot_y = X[sampled_rows], y[sampled_rows]
+            if np.linalg.matrix_rank(boot_X) == boot_X.shape[1]:
+                boot_slopes.append(np.linalg.lstsq(boot_X, boot_y, rcond=None)[0][0])
+        ci_low, ci_high = np.percentile(boot_slopes, [2.5, 97.5])
+
+        label = (f"{region_label}  |  slope={slope:.3f} "
+                 f"[{ci_low:.3f}, {ci_high:.3f}]")
+        ax.plot(summary["cumulative_count"], summary["mean"], color=color,
+                marker="o", markersize=8, markeredgecolor="white",
+                markeredgewidth=1.4, linewidth=3.2, label=label, zorder=4)
+        ax.fill_between(summary["cumulative_count"],
+                        summary["mean"] - summary["ci95"],
+                        summary["mean"] + summary["ci95"],
+                        color=color, alpha=0.18, linewidth=0, zorder=2)
+        print(f"{region} cumulative non-rewarded controlled slope: {slope:.4f} "
+              f"(bout-bootstrap 95% CI {ci_low:.4f}, {ci_high:.4f})")
+
+    ax.axhline(0, color="#334155", linestyle="--", linewidth=1.3, alpha=0.8)
+    ax.set_xlim(0.8, max_count + 0.2)
+    ax.set_xticks(np.arange(1, max_count + 1))
+    ax.set_xlabel("Cumulative non-rewarded lick number in bout", fontsize=12)
+    ax.set_ylabel("Distance change from first non-rewarded lick\n"
+                  "(standardized population units)", fontsize=12)
+    ax.set_title("Approach to the regional SVM separator as non-rewarded licks accumulate\n"
+                 "Negative values = closer | last licks excluded", fontsize=15, pad=14)
+    ax.grid(axis="y", color="#94A3B8", alpha=0.22)
+    ax.spines[["top", "right"]].set_visible(False)
+    ax.legend(frameon=True, facecolor="white", edgecolor="#CBD5E1", fontsize=10)
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_regional_distance_curves(region_results):
+    """Plot lick-aligned distance to each regional SVM separator."""
+    fig, axes = plt.subplots(1, 2, figsize=(13, 5.5), sharex=True, sharey=True)
+    styles = {"Rewarded": "#16A34A", "Non-rewarded": "#DC2626"}
+    for ax, region in zip(axes, ("M2", "CP")):
+        traces = region_results[region]["distance_traces"]
+        relative_time = traces["time"]
+        for group, color in styles.items():
+            values = traces[group]
+            if len(values) == 0:
+                continue
+            mean = values.mean(axis=0)
+            sem = values.std(axis=0, ddof=1) / np.sqrt(len(values))
+            ci = 1.96 * sem
+            ax.plot(relative_time, mean, color=color, linewidth=2.6,
+                    label=f"{group} (n={len(values)})")
+            ax.fill_between(relative_time, mean - ci, mean + ci,
+                            color=color, alpha=0.18, linewidth=0)
+        ax.axvline(0, color="black", linestyle="--", linewidth=1.2,
+                   label="Lick")
+        ax.axhline(0, color="#64748B", linestyle=":", linewidth=1.3,
+                   label="Pre-lick baseline")
+        ax.set_title(f"{region} distance to SVM separator")
+        ax.set_xlabel("Time from lick (s)")
+        ax.grid(alpha=0.2)
+        ax.legend(fontsize=8)
+    axes[0].set_ylabel("Distance change from pre-lick baseline (%)")
+    fig.suptitle("Lick-aligned distance change (negative = toward separator; mean ± 95% CI)", fontsize=14)
+    plt.tight_layout()
+    plt.show()
 
 
 def extract_y_from_locations(locations, name="locations"):
@@ -216,11 +952,12 @@ def plot_heatmap_probe(
     depth_bins,
     spike_density_smooth,
     depth_centers,
+    region_segments=None,
     bout_times=None,
     bout_color="#4FC3F7",
     title="Spike activity along probe",
 ):
-    """Plot heatmap of spike activity with optional bout markers"""
+    """Plot spike activity with optional bout markers and histology labels."""
     vmin = np.percentile(heatmap, 10)
     vmax = np.percentile(heatmap, 99)
 
@@ -238,6 +975,7 @@ def plot_heatmap_probe(
         heatmap,
         aspect="auto",
         origin="lower",
+        interpolation="nearest",
         extent=[time_bins[0], time_bins[-1], depth_bins[0], depth_bins[-1]],
         cmap="magma",
         vmin=vmin,
@@ -261,7 +999,29 @@ def plot_heatmap_probe(
     ax1.set_xlabel("Spike count")
     ax1.grid(alpha=0.3)
 
-    plt.tight_layout()
+    if region_segments:
+        y_min, y_max = depth_bins[0], depth_bins[-1]
+        for segment in region_segments:
+            start = max(float(segment["start_um"]), y_min)
+            end = min(float(segment["end_um"]), y_max)
+            if end <= start:
+                continue
+
+            for ax in (ax0, ax1):
+                ax.axhline(start, color="white", linewidth=0.6, alpha=0.55)
+
+            ax1.text(
+                1.04,
+                0.5 * (start + end),
+                str(segment["region"]),
+                transform=ax1.get_yaxis_transform(),
+                va="center",
+                ha="left",
+                fontsize=7,
+                clip_on=False,
+            )
+
+    plt.tight_layout(rect=(0, 0, 0.94, 1))
     plt.show()
 
 
