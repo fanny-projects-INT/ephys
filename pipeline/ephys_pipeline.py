@@ -7,11 +7,14 @@ from config import (
     RESUME_AFTER_KILOSORT,
     RESUME_AFTER_ANALYZER,
     KS_PARAMS,
+    DREDGE_PRESET,
+    DREDGE_OVERWRITE,
+    DREDGE_N_JOBS,
+    DREDGE_CHUNK_DURATION,
+    DREDGE_INTERPOLATION_KWARGS,
     BOMBCELL_THRESHOLDS,
     COMPRESS_KEEP_ORIGINAL,
     KS_REMOVE_EXISTING_FOLDER,
-    USE_PREPROCESSED_CACHE,
-    REMOVE_PREPROCESSED_CACHE_AFTER_SUCCESS,
     PREPROCESSED_CACHE_N_JOBS,
     PREPROCESSED_CACHE_CHUNK_DURATION,
     ANALYZER_N_JOBS,
@@ -20,16 +23,18 @@ from config import (
     EXPORT_CHUNK_DURATION,
     ALIGNMENT_PARAMS,
 )
-from spikeinterface.core import load
-
 from utils import (
     build_paths,
     compress_recordings,
     load_recordings,
-    preprocess_recordings,
-    cache_preprocessed_recordings,
-    remove_preprocessed_cache,
+    prepare_recordings_for_dredge,
+    estimate_dredge_motion,
+    apply_dredge_motion,
+    get_preprocessing_signature,
+    load_preprocessed_recordings,
+    materialize_preprocessed_recordings,
     run_kilosort4,
+    load_existing_sortings,
     build_sorting_analyzers,
     run_bombcell,
     export_alf,
@@ -37,7 +42,7 @@ from utils import (
 )
 
 
-def parse_args():
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Neuropixels processing pipeline")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
@@ -53,7 +58,7 @@ def parse_args():
     mode.add_argument(
         "--export-only",
         action="store_true",
-        help="Complete required IBL metrics and export existing analyzers to ALF",
+        help="Validate current analyzers and export them to ALF",
     )
     parser.add_argument(
         "--probe",
@@ -66,130 +71,13 @@ def parse_args():
         action="append",
         help="Only process this configured session; repeat the option to select several",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
 
-
-def select_probes(sess, requested_probes):
-    if not requested_probes:
-        return
-    missing = sorted(set(requested_probes) - set(sess["probes"]))
-    if missing:
-        raise ValueError(
-            f"[{sess['session_name']}] Requested probe(s) not found: {', '.join(missing)}"
-        )
-    sess["probes"] = {
-        probe: paths
-        for probe, paths in sess["probes"].items()
-        if probe in requested_probes
-    }
-    sess["present_probes"] = list(sess["probes"])
-
-
-def load_existing_sortings(sess, probes):
-    sess.setdefault("sortings", {})
-    for probe in probes:
-        paths = sess["probes"][probe]
-        sorting_json = paths["sorting_json"]
-        if not sorting_json.is_file():
-            raise FileNotFoundError(
-                f"[{sess['session_name']} | {probe}] Missing Kilosort output: {sorting_json}"
-            )
-        sess["sortings"][probe] = load(
-            sorting_json,
-            base_folder=sorting_json.parent,
-        )
-
-
-def process_single_probe(sess, probe, args):
-    """Run one probe through the full pipeline before starting the next one."""
-    compress_recordings(
-        sess,
-        keep_original=COMPRESS_KEEP_ORIGINAL,
+    preprocessing_signature = get_preprocessing_signature(
+        DREDGE_PRESET,
+        DREDGE_INTERPOLATION_KWARGS,
     )
 
-    load_recordings(sess)
-    preprocess_recordings(sess)
-
-    if USE_PREPROCESSED_CACHE:
-        cache_preprocessed_recordings(
-            sess,
-            n_jobs=PREPROCESSED_CACHE_N_JOBS,
-            chunk_duration=PREPROCESSED_CACHE_CHUNK_DURATION,
-        )
-
-    completed = False
-    try:
-        if args.analyzer_only:
-            load_existing_sortings(sess, [probe])
-        elif (sess["session_name"], probe) in RESUME_AFTER_KILOSORT:
-            print(f"Recovery run: reusing completed Kilosort output for {probe}")
-            load_existing_sortings(sess, [probe])
-        else:
-            run_kilosort4(
-                sess,
-                params=KS_PARAMS,
-                remove_existing_folder=KS_REMOVE_EXISTING_FOLDER,
-                probes=[probe],
-            )
-            if probe not in sess.get("sortings", {}):
-                error = sess.get("error_sorting", {}).get(probe, "unknown error")
-                raise RuntimeError(f"[{sess['session_name']} | {probe}] Kilosort failed: {error}")
-
-        resume_analyzer = (
-            not args.analyzer_only
-            and (sess["session_name"], probe) in RESUME_AFTER_ANALYZER
-        )
-        if resume_analyzer:
-            print(f"Recovery run: reusing completed analyzer for {probe}")
-            sess["analyzer_folders"] = {
-                probe: sess["probes"][probe]["analyzer_folder"]
-            }
-        else:
-            build_sorting_analyzers(
-                sess,
-                stop_on_error=True,
-                n_jobs=ANALYZER_N_JOBS,
-                chunk_duration=ANALYZER_CHUNK_DURATION,
-                thresholds=BOMBCELL_THRESHOLDS,
-                probes_to_process=[probe],
-            )
-
-        if args.analyzer_only:
-            completed = True
-            return
-
-        run_bombcell(
-            sess,
-            stop_on_error=True,
-            thresholds=BOMBCELL_THRESHOLDS,
-        )
-
-        export_alf(
-            sess,
-            stop_on_error=True,
-            n_jobs=EXPORT_N_JOBS,
-            chunk_duration=EXPORT_CHUNK_DURATION,
-        )
-
-        compute_and_save_alignment(
-            sess,
-            db_path=DB_PATH,
-            **ALIGNMENT_PARAMS,
-        )
-        completed = True
-    finally:
-        if USE_PREPROCESSED_CACHE and REMOVE_PREPROCESSED_CACHE_AFTER_SUCCESS:
-            if completed:
-                remove_preprocessed_cache(sess, probe)
-            elif probe in sess.get("preprocessed_cache_folders", {}):
-                print(
-                    f"[{sess['session_name']} | {probe}] pipeline incomplete; "
-                    "temporary cache kept"
-                )
-
-
-def main():
-    args = parse_args()
     selected_sessions = SESSION_LIST
     if args.session:
         unknown_sessions = sorted(set(args.session) - set(SESSION_LIST))
@@ -198,47 +86,151 @@ def main():
                 "Session(s) not present in config: " + ", ".join(unknown_sessions)
             )
         selected_sessions = [name for name in SESSION_LIST if name in args.session]
-    sessions = [
-        build_paths(session_name, data_root=DATA_ROOT)
-        for session_name in selected_sessions
-    ]
 
-    for sess in sessions:
-        select_probes(sess, args.probe)
+    for session_name in selected_sessions:
+        session = build_paths(session_name, data_root=DATA_ROOT)
+
+        if args.probe:
+            missing_probes = sorted(set(args.probe) - set(session["probes"]))
+            if missing_probes:
+                raise ValueError(
+                    f"[{session_name}] Requested probe(s) not found: "
+                    + ", ".join(missing_probes)
+                )
+            session["probes"] = {
+                probe: paths
+                for probe, paths in session["probes"].items()
+                if probe in args.probe
+            }
+
         print("\n" + "=" * 80)
-        print(f"SESSION: {sess['session_name']}")
+        print(f"SESSION: {session_name}")
         print("=" * 80)
 
         if args.alignment_only:
             compute_and_save_alignment(
-                sess,
+                session,
                 db_path=DB_PATH,
                 **ALIGNMENT_PARAMS,
             )
             continue
 
         if args.export_only:
-            sess["analyzer_folders"] = {
+            session["analyzer_folders"] = {
                 probe: paths["analyzer_folder"]
-                for probe, paths in sess["probes"].items()
+                for probe, paths in session["probes"].items()
             }
             export_alf(
-                sess,
+                session,
                 stop_on_error=True,
                 n_jobs=EXPORT_N_JOBS,
                 chunk_duration=EXPORT_CHUNK_DURATION,
             )
             continue
 
-        selected_probes = list(sess["probes"])
-        for probe in selected_probes:
-            probe_sess = build_paths(sess["session_name"], data_root=DATA_ROOT)
-            select_probes(probe_sess, [probe])
+        # Each probe completes this entire linear pipeline before the next one.
+        for probe in list(session["probes"]):
+            sess = build_paths(session_name, data_root=DATA_ROOT)
+            sess["probes"] = {probe: sess["probes"][probe]}
+            sess["present_probes"] = [probe]
+
             print("\n" + "-" * 80)
             print(f"PROBE: {probe} (complete pipeline before next probe)")
             print("-" * 80)
-            process_single_probe(probe_sess, probe, args)
 
+            # 1. Compress and load the AP recording.
+            compress_recordings(sess, keep_original=COMPRESS_KEEP_ORIGINAL)
+            load_recordings(sess)
 
-if __name__ == "__main__":
-    main()
+            cache_is_current = load_preprocessed_recordings(
+                sess,
+                preprocessing_signature,
+            )
+            if not cache_is_current:
+                # 2. Phase correction and bad-channel detection.
+                # 3. Interpolate bad channels and apply global median reference,
+                #    then derive a temporary 300 Hz high-pass view for DREDge.
+                prepare_recordings_for_dredge(sess)
+
+                # 4. Estimate non-rigid motion with the fast DREDge AP preset,
+                #    before whitening, then interpolate it on the broadband branch.
+                estimate_dredge_motion(
+                    sess,
+                    preset=DREDGE_PRESET,
+                    overwrite=DREDGE_OVERWRITE,
+                    n_jobs=DREDGE_N_JOBS,
+                    chunk_duration=DREDGE_CHUNK_DURATION,
+                )
+                apply_dredge_motion(
+                    sess,
+                    interpolation_kwargs=DREDGE_INTERPOLATION_KWARGS,
+                )
+
+                # 5. Persist the corrected signal. Future runs load it directly
+                #    and skip every preprocessing and DREDge step above.
+                materialize_preprocessed_recordings(
+                    sess,
+                    preprocessing_signature=preprocessing_signature,
+                    n_jobs=PREPROCESSED_CACHE_N_JOBS,
+                    chunk_duration=PREPROCESSED_CACHE_CHUNK_DURATION,
+                )
+
+            if args.analyzer_only:
+                load_existing_sortings(sess, probes=[probe])
+            elif (session_name, probe) in RESUME_AFTER_KILOSORT:
+                print(f"Recovery run: reusing completed Kilosort output for {probe}")
+                load_existing_sortings(sess, probes=[probe])
+            else:
+                # 6. Kilosort: high-pass -> whitening -> detection/sorting.
+                run_kilosort4(
+                    sess,
+                    params=KS_PARAMS,
+                    remove_existing_folder=KS_REMOVE_EXISTING_FOLDER,
+                    probes=[probe],
+                )
+                if probe not in sess.get("sortings", {}):
+                    error = sess.get("error_sorting", {}).get(probe, "unknown error")
+                    raise RuntimeError(f"[{session_name} | {probe}] Kilosort failed: {error}")
+
+            resume_analyzer = (
+                not args.analyzer_only
+                and (session_name, probe) in RESUME_AFTER_ANALYZER
+            )
+            if resume_analyzer:
+                print(f"Recovery run: reusing completed analyzer for {probe}")
+                sess["analyzer_folders"] = {
+                    probe: sess["probes"][probe]["analyzer_folder"]
+                }
+            else:
+                # 7. Waveforms, templates, amplitudes and quality metrics.
+                build_sorting_analyzers(
+                    sess,
+                    stop_on_error=True,
+                    n_jobs=ANALYZER_N_JOBS,
+                    chunk_duration=ANALYZER_CHUNK_DURATION,
+                    thresholds=BOMBCELL_THRESHOLDS,
+                    probes_to_process=[probe],
+                )
+
+            if args.analyzer_only:
+                continue
+
+            # 8. Bombcell classification and ALF export.
+            run_bombcell(
+                sess,
+                stop_on_error=True,
+                thresholds=BOMBCELL_THRESHOLDS,
+            )
+            export_alf(
+                sess,
+                stop_on_error=True,
+                n_jobs=EXPORT_N_JOBS,
+                chunk_duration=EXPORT_CHUNK_DURATION,
+            )
+
+            # 9. Behavior/ephys alignment.
+            compute_and_save_alignment(
+                sess,
+                db_path=DB_PATH,
+                **ALIGNMENT_PARAMS,
+            )

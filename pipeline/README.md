@@ -1,6 +1,7 @@
 # Ephys Pipeline
 
-Pipeline to process Neuropixels recordings using SpikeInterface, Kilosort4, Bombcell, and ALF export.
+Pipeline to process Neuropixels recordings using SpikeInterface DREDge,
+Kilosort4, Bombcell, and ALF export.
 
 ## Overview
 
@@ -8,22 +9,22 @@ This pipeline runs the following steps for each session:
 
 1. Compress raw .bin files to .cbin
 2. Load AP recordings
-3. Preprocess signals
-4. Run spike sorting with Kilosort4
-5. Compute sorting analyzers
-6. Run Bombcell quality control
-7. Export results to ALF format (IBL compatible)
-8. Compute and save behavior / ephys alignment
+3. Build the broadband sorting signal and a temporary high-pass DREDge view
+4. Estimate and apply non-rigid motion correction with DREDge AP
+5. Materialize the corrected broadband recording
+6. Run Kilosort4 high-pass, whitening, and spike sorting
+7. Compute sorting analyzers
+8. Run Bombcell quality control using Sliding RP contamination
+9. Export results to ALF format (IBL compatible)
+10. Compute and save behavior / ephys alignment
 
 ---
 
 ## Installation
 
-Create a Python environment:
+Use the project environment:
 
-python -m venv ephys_env
-source ephys_env/bin/activate   (Linux / Mac)
-ephys_env\Scripts\activate      (Windows)
+conda activate ephy_env_2
 
 Install dependencies:
 
@@ -56,6 +57,9 @@ SESSION_LIST = [
 Optional parameters:
 
 KS_PARAMS = {...}
+DREDGE_PRESET = "dredge_fast"
+DREDGE_N_JOBS = 2
+DREDGE_CHUNK_DURATION = "1s"
 COMPRESS_KEEP_ORIGINAL = False
 KS_REMOVE_EXISTING_FOLDER = True
 
@@ -84,6 +88,10 @@ DATA_ROOT/
         │
         ├── ks/
         │   └── probe00/
+        ├── motion/
+        │   └── probe00/
+        ├── preprocessed/
+        │   └── probe00/
         ├── sorting_analyzer/
         │   └── probe00/
         ├── bombcell/
@@ -101,6 +109,8 @@ DATA_ROOT/
 
 rec: raw or compressed SpikeGLX recordings  
 ks: Kilosort4 outputs  
+motion: DREDge parameters, detected peaks, locations, and motion field  
+preprocessed: persistent broadband recording corrected with DREDge  
 sorting_analyzer: SpikeInterface analyzer outputs  
 bombcell: Bombcell QC outputs  
 alf: exported ALF files for IBL GUI  
@@ -146,7 +156,7 @@ Rebuild analyzers from existing Kilosort outputs:
 
 python ephys_pipeline.py --analyzer-only
 
-Complete missing IBL metrics and export existing analyzers only:
+Validate and export analyzers produced by the current pipeline version:
 
 python ephys_pipeline.py --export-only
 
@@ -164,17 +174,29 @@ compress_recordings
 load_recordings  
 → Load AP recordings  
 
-preprocess_recordings  
-→ Phase shift, bad channel detection, bandpass (300–6000 Hz), interpolation, common referencing  
+prepare_recordings_for_dredge  
+→ Phase shift and bad-channel detection  
+→ Broadband sorting signal: bad-channel interpolation and global median reference  
+→ DREDge view: temporary 300 Hz high-pass of that broadband signal  
+
+estimate_dredge_motion  
+→ Detect peaks, localize them with grid convolution, then estimate non-rigid motion with `dredge_fast` / `dredge_ap`  
+
+apply_dredge_motion  
+→ Apply kriging motion interpolation to the broadband sorting branch, before whitening  
+
+materialize_preprocessed_recordings  
+→ Save the corrected recording permanently in `preprocessed/probeXX`  
 
 run_kilosort4  
-→ Run spike sorting  
+→ Apply Kilosort high-pass and local whitening, then run spike sorting  
+→ Kilosort drift correction is disabled with `nblocks=0`  
 
 build_sorting_analyzers  
-→ Compute waveforms, templates, amplitudes, metrics  
+→ Compute waveforms, templates, amplitudes, and quality metrics, including Sliding RP
 
 run_bombcell  
-→ Classify units (good / mua / noise)  
+→ Classify units (good / mua / noise); good units must have Sliding RP contamination < 0.1
 
 export_alf  
 → Export to ALF format (IBL compatible)  
@@ -190,6 +212,20 @@ compute_and_save_alignment
 
 - Supports probe00 and probe01  
 - Works with compressed (.cbin) files  
+- DREDge is the only motion-correction implementation. Kilosort motion
+  correction is disabled (`nblocks=0`).
+- Motion is estimated on a temporary high-pass view before whitening, but applied to a
+  separate broadband branch. Kilosort therefore applies the 300 Hz high-pass
+  only once; there is no duplicated SpikeInterface/Kilosort high-pass.
+- The corrected recording in `preprocessed/` is permanent, not a disposable
+  cache. SpikeInterface motion interpolation is lazy and cannot itself be
+  serialized as a standalone recording JSON.
+- Uses `sliding_rp_violation` as the sole Bombcell refractory-period quality
+  metric. It reports the minimum contamination supported at 90% confidence
+  while testing refractory periods from 0.5 to 10 ms; units must be below 10%
+  contamination.
+- Every analyzer must contain this metric. An incompatible analyzer is rejected
+  and must be rebuilt with `python ephys_pipeline.py --analyzer-only`.
 - Alignment uses LF sync channel  
 - Alignment assumes same mouse name in behavior DB and ephys folder  
 - Outputs can be overwritten depending on parameters  

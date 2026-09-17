@@ -1,9 +1,8 @@
 from pathlib import Path
-import gc
 import hashlib
 import shutil
 import json
-from time import perf_counter, sleep
+from time import perf_counter
 
 import numpy as np
 import pandas as pd
@@ -12,6 +11,7 @@ from scipy.signal import correlate
 
 from spikeinterface.extractors import read_cbin_ibl
 import spikeinterface.preprocessing as spre
+from spikeinterface.sortingcomponents.motion import interpolate_motion
 from spikeinterface.sorters import run_sorter, get_default_sorter_params
 import spikeinterface.full as si
 from spikeinterface.exporters import export_to_ibl_gui
@@ -25,7 +25,7 @@ _BOMBCELL_QUALITY_METRIC_GROUPS = {
     "snr": "snr",
     "amplitude_cutoff": "amplitude_cutoff",
     "num_spikes": "num_spikes",
-    "rp_contamination": "rp_violation",
+    "sliding_rp_violation": "sliding_rp_violation",
     "presence_ratio": "presence_ratio",
     "drift_ptp": "drift",
 }
@@ -230,6 +230,8 @@ def build_paths(session_name: str, data_root: Path) -> dict:
     alf_root = base_folder / "alf"
     analyzer_root = base_folder / "sorting_analyzer"
     bombcell_root = base_folder / "bombcell"
+    motion_root = base_folder / "motion"
+    preprocessed_root = base_folder / "preprocessed"
     shift_path = base_folder / "shift.txt"
 
     if not (rec_root / "probe00").is_dir():
@@ -247,6 +249,8 @@ def build_paths(session_name: str, data_root: Path) -> dict:
         alf_folder = alf_root / p
         analyzer_folder = analyzer_root / p
         bombcell_folder = bombcell_root / p
+        motion_folder = motion_root / p
+        preprocessed_folder = preprocessed_root / p
 
         ks_folder.mkdir(parents=True, exist_ok=True)
         alf_folder.mkdir(parents=True, exist_ok=True)
@@ -261,6 +265,8 @@ def build_paths(session_name: str, data_root: Path) -> dict:
             "alf_folder": alf_folder,
             "analyzer_folder": analyzer_folder,
             "bombcell_folder": bombcell_folder,
+            "motion_folder": motion_folder,
+            "preprocessed_folder": preprocessed_folder,
             "recording_json": ks_folder / "recording.json",
             "sorting_json": ks_folder / "sorting.json",
             "output_folder": ks_folder,
@@ -307,84 +313,224 @@ def load_recordings(sess: dict) -> dict:
     return sess
 
 
-def preprocess_recordings(sess):
-    """
-    Apply preprocessing to all recordings.
-    """
-    print(f"\nPreprocess: {sess['session_name']}")
+def prepare_recordings_for_dredge(sess: dict) -> dict:
+    """Build separate broadband sorting and filtered DREDge branches."""
+    print(f"\nPreprocess before DREDge: {sess['session_name']}")
 
     recordings = sess["recordings"]
-    recordings_pp = {}
+    sorting_recordings = {}
+    motion_recordings = {}
     preprocess_info = {}
 
     for probe_name, rec in recordings.items():
         print(f"  {probe_name}")
 
-        rec_pp = spre.phase_shift(rec)
+        phase_corrected = spre.phase_shift(rec)
 
         bad_channel_ids, channel_labels = spre.detect_bad_channels(
-            rec_pp,
+            phase_corrected,
             method="coherence+psd",
         )
 
         print(f"    bad channels: {len(bad_channel_ids)}")
 
-        rec_pp = spre.bandpass_filter(
-            rec_pp,
-            freq_min=300,
-            freq_max=6000,
-        )
-
+        sorting_recording = phase_corrected
         if len(bad_channel_ids) > 0:
-            rec_pp = spre.interpolate_bad_channels(
-                rec_pp,
+            sorting_recording = spre.interpolate_bad_channels(
+                sorting_recording,
                 bad_channel_ids=bad_channel_ids,
             )
 
-        rec_pp = spre.common_reference(
-            rec_pp,
+        sorting_recording = spre.common_reference(
+            sorting_recording,
             operator="median",
             reference="global",
         )
 
-        recordings_pp[probe_name] = rec_pp
+        # DREDge sees only a temporary high-pass view of the broadband sorting
+        # signal. Kilosort later filters the corrected sorting signal once.
+        motion_recording = spre.highpass_filter(
+            sorting_recording,
+            freq_min=300,
+        )
+
+        sorting_recordings[probe_name] = sorting_recording
+        motion_recordings[probe_name] = motion_recording
         preprocess_info[probe_name] = {
             "bad_channel_ids": list(bad_channel_ids),
             "channel_labels": list(channel_labels),
             "n_bad_channels": len(bad_channel_ids),
         }
 
-    sess["recordings"] = recordings_pp
+    sess["recordings"] = sorting_recordings
+    sess["motion_estimation_recordings"] = motion_recordings
     sess["preprocess_info"] = preprocess_info
 
     return sess
 
 
-def cache_preprocessed_recordings(
+def estimate_dredge_motion(
     sess: dict,
+    preset: str = "dredge",
+    overwrite: bool = True,
+    n_jobs: int = 1,
+    chunk_duration: str = "1s",
+) -> dict:
+    """Estimate one non-rigid DREDge motion field per probe."""
+    print(f"\nDREDge motion estimation: {sess['session_name']}")
+    motions = {}
+
+    for probe, recording in sess["motion_estimation_recordings"].items():
+        motion_folder = Path(sess["probes"][probe]["motion_folder"])
+        print(f"  {probe} | preset={preset}")
+        motions[probe] = spre.compute_motion(
+            recording,
+            preset=preset,
+            folder=motion_folder,
+            overwrite=overwrite,
+            progress_bar=True,
+            n_jobs=n_jobs,
+            chunk_duration=chunk_duration,
+        )
+
+    sess["motions"] = motions
+    return sess
+
+
+def apply_dredge_motion(
+    sess: dict,
+    interpolation_kwargs: dict | None = None,
+) -> dict:
+    """Apply DREDge motion fields to the broadband sorting recordings."""
+    if interpolation_kwargs is None:
+        interpolation_kwargs = {}
+
+    print(f"\nDREDge motion interpolation: {sess['session_name']}")
+    corrected_recordings = {}
+    for probe, recording in sess["recordings"].items():
+        print(f"  {probe}")
+        float_recording = spre.astype(recording, dtype="float32")
+        corrected_recordings[probe] = interpolate_motion(
+            float_recording,
+            sess["motions"][probe],
+            **interpolation_kwargs,
+        )
+
+    sess["recordings"] = corrected_recordings
+    sess.pop("motion_estimation_recordings", None)
+    return sess
+
+
+def get_preprocessing_signature(
+    dredge_preset: str,
+    interpolation_kwargs: dict,
+) -> str:
+    """Return the unique signature of the current preprocessing recipe."""
+    recipe = {
+        "spikeinterface_version": si.__version__,
+        "ordered_preprocessing": [
+            {"phase_shift": {}},
+            {"bad_channel_detection": {"method": "coherence+psd"}},
+            {"bad_channel_interpolation": {}},
+            {"common_reference": {"operator": "median", "reference": "global"}},
+            {"dredge_estimation_view_highpass_hz": 300},
+        ],
+        "dredge_preset": dredge_preset,
+        "dredge_interpolation": interpolation_kwargs,
+        "sorting_branch_frequency_filter": None,
+    }
+    return hashlib.sha256(
+        json.dumps(recipe, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def load_preprocessed_recordings(
+    sess: dict,
+    preprocessing_signature: str,
+) -> bool:
+    """Load all corrected recordings only when the cache is complete and current."""
+    loaded_recordings = {}
+    preprocessed_folders = {}
+
+    for probe, source_recording in sess["recordings"].items():
+        folder = Path(sess["probes"][probe]["preprocessed_folder"]).resolve()
+        manifest_path = folder / "cache_manifest.json"
+        if not folder.is_dir() or not manifest_path.is_file():
+            return False
+
+        try:
+            with manifest_path.open("r", encoding="utf-8") as stream:
+                manifest = json.load(stream)
+            if manifest.get("preprocessing_signature") != preprocessing_signature:
+                print(f"[{sess['session_name']} | {probe}] preprocessing recipe changed")
+                return False
+
+            cached = si.load(folder)
+            expected = {
+                "num_channels": source_recording.get_num_channels(),
+                "num_samples": source_recording.get_total_samples(),
+                "sampling_frequency": source_recording.get_sampling_frequency(),
+            }
+            if any(manifest.get(key) != value for key, value in expected.items()):
+                print(f"[{sess['session_name']} | {probe}] source recording changed")
+                return False
+            if (
+                cached.get_num_channels() != expected["num_channels"]
+                or cached.get_total_samples() != expected["num_samples"]
+                or cached.get_sampling_frequency() != expected["sampling_frequency"]
+            ):
+                print(f"[{sess['session_name']} | {probe}] corrected recording is incomplete")
+                return False
+        except Exception as error:
+            print(
+                f"[{sess['session_name']} | {probe}] corrected recording cannot be loaded: "
+                f"{error}"
+            )
+            return False
+
+        loaded_recordings[probe] = cached
+        preprocessed_folders[probe] = folder
+
+    sess["recordings"] = loaded_recordings
+    sess["preprocessed_folders"] = preprocessed_folders
+    print(f"\nReusing corrected recordings: {sess['session_name']}")
+    return True
+
+
+def materialize_preprocessed_recordings(
+    sess: dict,
+    preprocessing_signature: str,
     n_jobs: int = 1,
     chunk_duration: str = "1s",
     overwrite: bool = True,
 ) -> dict:
-    """Materialize preprocessed recordings once for fast repeated access."""
+    """Persist motion-corrected recordings for sorting and analyzer reloads."""
     session = sess["session_name"]
     recordings = sess["recordings"]
-    source_recordings = dict(sess.get("source_recordings", {}))
-    cache_folders = dict(sess.get("preprocessed_cache_folders", {}))
+    preprocessed_folders = dict(sess.get("preprocessed_folders", {}))
     cached_recordings = {}
 
-    print(f"\nCache preprocessed: {session}")
+    print(f"\nMaterialize corrected recordings: {session}")
 
     for probe, recording in recordings.items():
         tag = f"{session} | {probe}"
-        cache_root = (Path(sess["base_folder"]) / "preprocessed_cache").resolve()
-        cache_folder = (cache_root / probe).resolve()
+        cache_root = (Path(sess["base_folder"]) / "preprocessed").resolve()
+        cache_folder = Path(sess["probes"][probe]["preprocessed_folder"]).resolve()
         cache_manifest = cache_folder / "cache_manifest.json"
         cache_root.mkdir(parents=True, exist_ok=True)
         provenance = recording.to_dict(relative_to=cache_root, recursive=True)
-        cache_signature = hashlib.sha256(
+        signature = hashlib.sha256(
             json.dumps(provenance, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest()
+        )
+        motion = sess["motions"][probe]
+        signature.update(np.ascontiguousarray(motion.spatial_bins_um).tobytes())
+        for displacement, temporal_bins in zip(
+            motion.displacement,
+            motion.temporal_bins_s,
+        ):
+            signature.update(np.ascontiguousarray(displacement).tobytes())
+            signature.update(np.ascontiguousarray(temporal_bins).tobytes())
+        cache_signature = signature.hexdigest()
         if cache_folder.parent != cache_root:
             raise RuntimeError(f"[{tag}] unsafe cache path: {cache_folder}")
 
@@ -392,6 +538,8 @@ def cache_preprocessed_recordings(
             try:
                 with cache_manifest.open("r", encoding="utf-8") as stream:
                     manifest = json.load(stream)
+                if manifest.get("preprocessing_signature") != preprocessing_signature:
+                    raise ValueError("preprocessing recipe mismatch")
                 if manifest.get("preprocessing_sha256") != cache_signature:
                     raise ValueError("preprocessing signature mismatch")
                 cached = si.load(cache_folder)
@@ -405,13 +553,12 @@ def cache_preprocessed_recordings(
             except Exception:
                 if not overwrite:
                     raise FileExistsError(f"[{tag}] invalid cache exists: {cache_folder}")
-                print(f"[{tag}] removing incomplete temporary cache")
+                print(f"[{tag}] replacing incompatible corrected recording")
                 shutil.rmtree(cache_folder)
             else:
-                print(f"[{tag}] reusing existing temporary cache")
-                source_recordings[probe] = recording
+                print(f"[{tag}] reusing identical corrected recording")
                 cached_recordings[probe] = cached
-                cache_folders[probe] = cache_folder
+                preprocessed_folders[probe] = cache_folder
                 continue
 
         dtype = np.dtype(recording.get_dtype())
@@ -429,7 +576,7 @@ def cache_preprocessed_recordings(
             )
 
         print(
-            f"[{tag}] writing temporary cache | "
+            f"[{tag}] writing corrected recording | "
             f"estimated={estimated_bytes / 2**30:.1f} GiB | workers={n_jobs}"
         )
         start = perf_counter()
@@ -444,69 +591,26 @@ def cache_preprocessed_recordings(
             json.dumps(
                 {
                     "preprocessing_sha256": cache_signature,
+                    "preprocessing_signature": preprocessing_signature,
                     "dtype": dtype.str,
                     "estimated_bytes": estimated_bytes,
+                    "num_channels": recording.get_num_channels(),
+                    "num_samples": recording.get_total_samples(),
+                    "sampling_frequency": recording.get_sampling_frequency(),
                 },
                 indent=2,
             ),
             encoding="utf-8",
         )
         elapsed = perf_counter() - start
-        print(f"[{tag}] cache ready in {elapsed / 60:.1f} min")
+        print(f"[{tag}] corrected recording ready in {elapsed / 60:.1f} min")
 
-        source_recordings[probe] = recording
         cached_recordings[probe] = cached
-        cache_folders[probe] = cache_folder
+        preprocessed_folders[probe] = cache_folder
 
-    sess["source_recordings"] = source_recordings
     sess["recordings"] = cached_recordings
-    sess["preprocessed_cache_folders"] = cache_folders
+    sess["preprocessed_folders"] = preprocessed_folders
     return sess
-
-
-def remove_preprocessed_cache(sess: dict, probe: str) -> None:
-    """Remove one temporary cache without touching permanent session data."""
-    cache_value = sess.get("preprocessed_cache_folders", {}).get(probe)
-    if cache_value is None:
-        return
-
-    cache_root = (Path(sess["base_folder"]) / "preprocessed_cache").resolve()
-    cache_folder = Path(cache_value).resolve()
-    if cache_folder.parent != cache_root:
-        raise RuntimeError(f"Refusing to remove unsafe cache path: {cache_folder}")
-
-    cached_recording = sess.get("recordings", {}).pop(probe, None)
-    source_recording = sess.get("source_recordings", {}).get(probe)
-    if source_recording is not None:
-        sess.get("recordings", {})[probe] = source_recording
-    for segment in getattr(cached_recording, "_recording_segments", []):
-        file_handle = getattr(segment, "file", None)
-        if file_handle is not None and not file_handle.closed:
-            file_handle.close()
-    del cached_recording
-    gc.collect()
-
-    if cache_folder.is_dir():
-        removed = False
-        for attempt in range(3):
-            try:
-                shutil.rmtree(cache_folder)
-                removed = True
-                break
-            except PermissionError:
-                gc.collect()
-                sleep(1)
-        if not removed:
-            print(
-                f"[{sess['session_name']} | {probe}] warning: temporary cache "
-                f"is still in use and was kept at {cache_folder}"
-            )
-            return
-        print(f"[{sess['session_name']} | {probe}] temporary cache removed")
-
-    sess.get("preprocessed_cache_folders", {}).pop(probe, None)
-    if cache_root.is_dir() and not any(cache_root.iterdir()):
-        cache_root.rmdir()
 
 
 def run_kilosort4(
@@ -548,11 +652,10 @@ def run_kilosort4(
                 **params,
             )
 
-            permanent_recording = sess.get("source_recordings", {}).get(probe, recording)
-            permanent_recording.dump_to_json(recording_json, relative_to=ks_folder)
+            recording.dump_to_json(recording_json, relative_to=ks_folder)
             sorter_recording_json = ks_folder / "spikeinterface_recording.json"
             if sorter_recording_json.is_file():
-                permanent_recording.dump_to_json(
+                recording.dump_to_json(
                     sorter_recording_json,
                     relative_to=ks_folder,
                 )
@@ -569,6 +672,24 @@ def run_kilosort4(
             sess.setdefault("error_sorting", {})
             sess["error_sorting"][probe] = str(e)
 
+    return sess
+
+
+def load_existing_sortings(sess: dict, probes: list[str] | None = None) -> dict:
+    """Load previously saved Kilosort sorting extractors."""
+    sess.setdefault("sortings", {})
+    selected_probes = sess["probes"] if probes is None else probes
+    for probe in selected_probes:
+        sorting_json = Path(sess["probes"][probe]["sorting_json"])
+        if not sorting_json.is_file():
+            raise FileNotFoundError(
+                f"[{sess['session_name']} | {probe}] Missing Kilosort output: "
+                f"{sorting_json}"
+            )
+        sess["sortings"][probe] = si.load(
+            sorting_json,
+            base_folder=sorting_json.parent,
+        )
     return sess
 
 
@@ -614,46 +735,26 @@ def build_sorting_analyzers(
 
         try:
             recording = recordings[probe]
-            permanent_recording = sess.get("source_recordings", {}).get(probe, recording)
             sorting = sortings[probe]
             analyzer_folder = Path(P["analyzer_folder"])
             analyzer_folder.parent.mkdir(parents=True, exist_ok=True)
 
             print(f"[{tag}] computing analyzer")
 
-            if permanent_recording is not recording:
-                print(f"[{tag}] estimating sparsity from temporary cache")
-                sparsity = si.estimate_sparsity(
-                    sorting,
-                    recording,
-                    n_jobs=n_jobs,
-                    chunk_duration=chunk_duration,
-                    progress_bar=True,
-                )
-                analyzer = si.create_sorting_analyzer(
-                    sorting=sorting,
-                    recording=permanent_recording,
-                    sparsity=sparsity,
-                    format="binary_folder",
-                    folder=analyzer_folder,
-                    overwrite=overwrite,
-                )
-                analyzer.set_temporary_recording(recording)
-            else:
-                analyzer = si.create_sorting_analyzer(
-                    sorting=sorting,
-                    recording=recording,
-                    format="binary_folder",
-                    folder=analyzer_folder,
-                    overwrite=overwrite,
-                    n_jobs=n_jobs,
-                    chunk_duration=chunk_duration,
-                    progress_bar=True,
-                )
-
-            active_thresholds = (
-                sc.bombcell_get_default_thresholds() if thresholds is None else thresholds
+            analyzer = si.create_sorting_analyzer(
+                sorting=sorting,
+                recording=recording,
+                format="binary_folder",
+                folder=analyzer_folder,
+                overwrite=overwrite,
+                n_jobs=n_jobs,
+                chunk_duration=chunk_duration,
+                progress_bar=True,
             )
+
+            if thresholds is None:
+                raise ValueError("Explicit Bombcell thresholds are required")
+            active_thresholds = thresholds
             quality_metric_names, template_metric_names = get_bombcell_metric_plan(
                 active_thresholds
             )
@@ -738,37 +839,25 @@ def export_alf(
             print(f"[{tag}] exporting")
 
             analyzer = si.load_sorting_analyzer(analyzer_folder)
-            temporary_recording = sess.get("recordings", {}).get(probe)
-            if (
-                probe in sess.get("preprocessed_cache_folders", {})
-                and temporary_recording is not None
-            ):
-                analyzer.set_temporary_recording(temporary_recording)
-
-            if analyzer.has_extension("quality_metrics"):
-                quality_metrics = analyzer.get_extension("quality_metrics").get_data()
-                missing_groups = list(
-                    dict.fromkeys(
-                        metric_group
-                        for column, metric_group in _IBL_EXPORT_QUALITY_METRICS.items()
-                        if column not in quality_metrics.columns
-                    )
+            if not analyzer.has_extension("quality_metrics"):
+                raise ValueError(
+                    "Analyzer has no quality_metrics extension; rebuild it with "
+                    "--analyzer-only"
                 )
-            else:
-                missing_groups = _IBL_EXPORT_QUALITY_METRIC_GROUPS
 
-            if missing_groups:
-                print(
-                    f"[{tag}] computing missing IBL quality metrics: "
-                    f"{', '.join(missing_groups)}"
-                )
-                analyzer.compute(
-                    "quality_metrics",
-                    metric_names=missing_groups,
-                    delete_existing_metrics=False,
-                    n_jobs=n_jobs,
-                    chunk_duration=chunk_duration,
-                    progress_bar=True,
+            quality_metrics = analyzer.get_extension("quality_metrics").get_data()
+            required_quality_metrics = {
+                *_IBL_EXPORT_QUALITY_METRICS,
+                "sliding_rp_violation",
+            }
+            missing_quality_metrics = sorted(
+                required_quality_metrics - set(quality_metrics.columns)
+            )
+            if missing_quality_metrics:
+                raise ValueError(
+                    "Analyzer is missing required quality metrics: "
+                    + ", ".join(missing_quality_metrics)
+                    + ". Rebuild it with --analyzer-only"
                 )
 
             export_to_ibl_gui(
@@ -822,9 +911,14 @@ def run_bombcell(
             sorting_analyzer = si.load_sorting_analyzer(analyzer_folder)
 
             if thresholds is None:
-                active_thresholds = sc.bombcell_get_default_thresholds()
-            else:
-                active_thresholds = thresholds
+                raise ValueError("Explicit Bombcell thresholds are required")
+            active_thresholds = thresholds
+
+            combined_metrics = sorting_analyzer.get_metrics_extension_data()
+            invalid_metric_count = count_bombcell_invalid_metrics(
+                combined_metrics,
+                active_thresholds,
+            )
 
             bombcell_labels = sc.bombcell_label_units(
                 sorting_analyzer,
@@ -832,12 +926,6 @@ def run_bombcell(
                 label_non_somatic=True,
                 split_non_somatic_good_mua=True,
             )
-            combined_metrics = sorting_analyzer.get_metrics_extension_data()
-            invalid_metric_count = count_bombcell_invalid_metrics(
-                combined_metrics,
-                active_thresholds,
-            )
-
             bombcell_labels.to_csv(bombcell_folder / "bombcell_labels.csv")
 
             bombcell_outputs[probe] = {

@@ -31,22 +31,19 @@ SESSION_LIST = [
 
 # Completed Kilosort outputs to reuse, identified per session and probe.
 RESUME_AFTER_KILOSORT = set()
-# Completed analyzers to reuse. Missing IBL metrics are appended at export time.
+# Completed analyzers from the current pipeline version that can be reused.
 RESUME_AFTER_ANALYZER = set()
 
 KS_PARAMS = get_default_sorter_params("kilosort4")
 
-# Kilosort 4 preprocessing and spike-sorting options.
-# Set nblocks=0 if drift was already corrected upstream; use 1 for rigid drift
-# correction or a larger value for non-rigid correction along the probe.
+# Kilosort keeps its high-pass and whitening. DREDge performs the only drift
+# correction upstream, so Kilosort motion correction is disabled with nblocks=0.
 KS_PARAMS.update(
     {
         "highpass_cutoff": 300,
         "do_CAR": False,
         "whitening_range": 32,
-        "nblocks": 3,
-        "binning_depth": 5,
-        "drift_smoothing": [0.5, 0.5, 0.5],
+        "nblocks": 0,
         "Th_universal": 8,
         "Th_learned": 7,
         "batch_size": 60000,
@@ -55,30 +52,41 @@ KS_PARAMS.update(
     }
 )
 
+# Fast SpikeInterface DREDge AP preset (grid-convolution peak localization).
+# Motion is estimated from a temporary 300 Hz high-pass view, then interpolated
+# onto the broadband sorting branch.
+DREDGE_PRESET = "dredge_fast"
+DREDGE_OVERWRITE = True
+DREDGE_N_JOBS = 2
+DREDGE_CHUNK_DURATION = "1s"
+DREDGE_INTERPOLATION_KWARGS = {
+    "border_mode": "force_extrapolate",
+    "spatial_interpolation_method": "kriging",
+    "sigma_um": 20.0,
+    "p": 2,
+}
+
 # Bombcell unit-quality thresholds. A unit must pass every enabled MUA
 # threshold to be labeled "good". Set a bound to None to disable that bound.
 BOMBCELL_THRESHOLDS = bombcell_get_default_thresholds()
-BOMBCELL_THRESHOLDS["mua"].update(
-    {
-        "amplitude_median": {"greater": 30, "less": None, "abs": True},  # uV
-        "snr": {"greater": 5, "less": None},
-        "amplitude_cutoff": {"greater": None, "less": 0.2},
-        "num_spikes": {"greater": 300, "less": None},
-        "rp_contamination": {"greater": None, "less": 0.1},
-        "presence_ratio": {"greater": 0.5, "less": None},
-        "drift_ptp": {"greater": None, "less": 100},  # um
-    }
-)
+BOMBCELL_THRESHOLDS["mua"] = {
+    "amplitude_median": {"greater": 30, "less": None, "abs": True},  # uV
+    "snr": {"greater": 5, "less": None},
+    "amplitude_cutoff": {"greater": None, "less": 0.2},
+    "num_spikes": {"greater": 300, "less": None},
+    # Minimum contamination supported at 90% confidence across 0.5-10 ms RP.
+    "sliding_rp_violation": {"greater": None, "less": 0.1},
+    "presence_ratio": {"greater": 0.5, "less": None},
+    "drift_ptp": {"greater": None, "less": 100},  # um
+}
 
 # Keep raw files for the first full run in the new environment. Remove them
 # only after the compressed recordings and all outputs have been verified.
 COMPRESS_KEEP_ORIGINAL = True
 KS_REMOVE_EXISTING_FOLDER = True
 
-# Materialize the SpikeInterface preprocessing once per probe, reuse it for
-# Kilosort/analyzer/export, then remove it only after the full probe succeeds.
-USE_PREPROCESSED_CACHE = True
-REMOVE_PREPROCESSED_CACHE_AFTER_SUCCESS = True
+# DREDge interpolation is materialized once and kept as the canonical corrected
+# recording used by Kilosort, analyzers, and later export/reload operations.
 PREPROCESSED_CACHE_N_JOBS = 2
 PREPROCESSED_CACHE_CHUNK_DURATION = "1s"
 

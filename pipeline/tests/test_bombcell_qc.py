@@ -31,7 +31,7 @@ class BombcellQCTests(unittest.TestCase):
             },
             "mua": {
                 "snr": {"greater": 5, "less": None},
-                "rp_contamination": {"greater": None, "less": 0.1},
+                "sliding_rp_violation": {"greater": None, "less": 0.1},
                 "amplitude_cutoff": {"greater": None, "less": None},
             },
             "non-somatic": {
@@ -41,7 +41,7 @@ class BombcellQCTests(unittest.TestCase):
 
         quality, template = get_bombcell_metric_plan(thresholds)
 
-        self.assertEqual(quality, ["snr", "rp_violation"])
+        self.assertEqual(quality, ["snr", "sliding_rp_violation"])
         self.assertEqual(template, ["number_of_peaks", "waveform_ratios", "waveform_widths"])
         self.assertNotIn("nearest_neighbor", quality)
         self.assertNotIn("mahalanobis", quality)
@@ -82,12 +82,11 @@ class BombcellQCTests(unittest.TestCase):
     def test_missing_required_metric_fails_explicitly(self):
         thresholds = {
             "mua": {
-                "snr": {"greater": 5, "less": None},
+                "sliding_rp_violation": {"greater": None, "less": 0.1},
             },
         }
-        labels = pd.DataFrame({"bombcell_label": ["good"]}, index=[1])
 
-        with self.assertRaisesRegex(ValueError, "snr"):
+        with self.assertRaisesRegex(ValueError, "sliding_rp_violation"):
             count_bombcell_invalid_metrics(pd.DataFrame(index=[1]), thresholds)
 
 
