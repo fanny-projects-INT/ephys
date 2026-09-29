@@ -43,6 +43,8 @@ Then edit it:
 from pathlib import Path
 DATA_ROOT = Path(r"F:\Data_Mice_IBL")
 DB_PATH = Path(r"F:\Data_Mice_IBL\full_db_all_rigs.feather")
+LEGACY_DATA_ROOT = Path(r"\\server\share\legacy_coregistration_db")
+MIGRATE_LEGACY_RECORDINGS = True
 
 SESSIONS_BY_MOUSE = {
     "VF087": ["2026_07_10", "2026_07_11"],
@@ -74,6 +76,15 @@ EXPORT_CHUNK_DURATION = "1s"
 ## Data structure
 
 Only the rec/ folder is required at the beginning. All other folders are created automatically.
+
+For legacy sessions, `ephys_pipeline_convertion.py` first copies only `Rec/` from
+`LEGACY_DATA_ROOT` to `DATA_ROOT`. Complete files are skipped on reruns, and
+old `KS`, `Brainreg`, and ALF processing outputs are not migrated. The three
+histology JSON files are copied separately into the newly exported ALF.
+Raw `.bin` files already converted locally to a complete `.cbin`/`.ch` pair
+are also treated as migrated and are not copied from the NAS again.
+When both formats exist in the legacy source itself, only the compressed pair
+is migrated.
 
 ```
 DATA_ROOT/
@@ -110,7 +121,7 @@ DATA_ROOT/
 rec: raw or compressed SpikeGLX recordings  
 ks: Kilosort4 outputs  
 motion: DREDge parameters, detected peaks, locations, and motion field  
-preprocessed: persistent broadband recording corrected with DREDge  
+preprocessed: temporary broadband recording corrected with DREDge
 sorting_analyzer: SpikeInterface analyzer outputs  
 bombcell: Bombcell QC outputs  
 alf: exported ALF files for IBL GUI  
@@ -144,9 +155,13 @@ SESSIONS_BY_MOUSE = {
     "VF088": ["2026_07_12"],
 }
 
-Run:
+Process normal recordings already organized under `DATA_ROOT`:
 
 python ephys_pipeline.py
+
+Migrate and process old recordings from `LEGACY_DATA_ROOT`:
+
+python ephys_pipeline_convertion.py
 
 Recompute alignment only (without rerunning preprocessing or Kilosort):
 
@@ -163,6 +178,10 @@ python ephys_pipeline.py --export-only
 Restrict any mode to one configured session and/or probe:
 
 python ephys_pipeline.py --export-only --session VF087_2026_07_15 --probe probe00
+
+The conversion pipeline accepts the same options, for example:
+
+python ephys_pipeline_convertion.py --session VF074_2026_03_25 --probe probe00
 
 ---
 
@@ -217,9 +236,18 @@ compute_and_save_alignment
 - Motion is estimated on a temporary high-pass view before whitening, but applied to a
   separate broadband branch. Kilosort therefore applies the 300 Hz high-pass
   only once; there is no duplicated SpikeInterface/Kilosort high-pass.
-- The corrected recording in `preprocessed/` is permanent, not a disposable
-  cache. SpikeInterface motion interpolation is lazy and cannot itself be
-  serialized as a standalone recording JSON.
+- The corrected recording in `preprocessed/` is a working cache. It is kept
+  during DREDge, Kilosort, analyzer computation and ALF export, then removed
+  only after the full probe and alignment succeed. A later analyzer rebuild
+  requiring traces will regenerate it.
+- When `LEGACY_DATA_ROOT` is configured, `channel_locations.json`,
+  `xyz_picks.json`, and `prev_alignments.json` are copied directly from the
+  matching legacy `alf/probeXX` into the new ALF after export. No additional
+  histology folder is created.
+- If the behavior database contains several rows for the same mouse and date,
+  every candidate is aligned to the ephys sync events. The candidate with
+  valid residuals and the highest match fraction is selected automatically;
+  its database index and `Version` are recorded in `alignment_affine.json`.
 - Uses `sliding_rp_violation` as the sole Bombcell refractory-period quality
   metric. It reports the minimum contamination supported at 90% confidence
   while testing refractory periods from 0.5 to 10 ms; units must be below 10%

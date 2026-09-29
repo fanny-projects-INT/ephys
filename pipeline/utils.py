@@ -1,8 +1,10 @@
 from pathlib import Path
+import gc
 import hashlib
 import shutil
 import json
-from time import perf_counter
+import os
+from time import perf_counter, sleep
 
 import numpy as np
 import pandas as pd
@@ -369,6 +371,102 @@ def prepare_recordings_for_dredge(sess: dict) -> dict:
     return sess
 
 
+def migrate_legacy_recordings(
+    session_name: str,
+    legacy_data_root: Path,
+    data_root: Path,
+) -> None:
+    """Copy only legacy Rec files to the current rec tree, safely and resumably."""
+    mouse, date = session_name.split("_", 1)
+    legacy_session = Path(legacy_data_root) / mouse / date
+    source_rec = next(
+        (path for path in (legacy_session / "Rec", legacy_session / "rec") if path.is_dir()),
+        None,
+    )
+    if source_rec is None:
+        raise FileNotFoundError(
+            f"[{session_name}] No legacy Rec folder in {legacy_session}"
+        )
+
+    all_source_files = sorted(path for path in source_rec.rglob("*") if path.is_file())
+    source_files = []
+    for source in all_source_files:
+        if source.name.endswith((".ap.bin", ".lf.bin")):
+            compressed = source.with_suffix(".cbin")
+            compression_index = source.with_suffix(".ch")
+            if (
+                compressed.is_file()
+                and compressed.stat().st_size > 0
+                and compression_index.is_file()
+                and compression_index.stat().st_size > 0
+            ):
+                print(
+                    f"[{session_name}] using legacy compressed pair instead of "
+                    f"redundant raw file: {source.name}"
+                )
+                continue
+        source_files.append(source)
+    if not source_files:
+        raise FileNotFoundError(f"[{session_name}] No recording files in {source_rec}")
+
+    destination_rec = Path(data_root) / mouse / date / "rec"
+
+    def is_already_local(source: Path, destination: Path) -> bool:
+        if destination.is_file() and destination.stat().st_size == source.stat().st_size:
+            return True
+        if source.name.endswith((".ap.bin", ".lf.bin")):
+            compressed = destination.with_suffix(".cbin")
+            compression_index = destination.with_suffix(".ch")
+            return (
+                compressed.is_file()
+                and compressed.stat().st_size > 0
+                and compression_index.is_file()
+                and compression_index.stat().st_size > 0
+            )
+        return False
+
+    bytes_to_copy = 0
+    for source in source_files:
+        destination = destination_rec / source.relative_to(source_rec)
+        if not is_already_local(source, destination):
+            bytes_to_copy += source.stat().st_size
+
+    free_bytes = shutil.disk_usage(Path(data_root).anchor).free
+    if bytes_to_copy > free_bytes:
+        raise OSError(
+            f"[{session_name}] Not enough free space for migration: "
+            f"{bytes_to_copy / 1024**3:.1f} GiB needed, "
+            f"{free_bytes / 1024**3:.1f} GiB available"
+        )
+
+    print(
+        f"\nMigration NAS -> local: {session_name} | "
+        f"{bytes_to_copy / 1024**3:.1f} GiB remaining"
+    )
+    for source in source_files:
+        destination = destination_rec / source.relative_to(source_rec)
+        source_size = source.stat().st_size
+        if is_already_local(source, destination):
+            print(f"[{session_name}] already migrated: {destination.name}")
+            continue
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        temporary = destination.with_name(destination.name + ".copying")
+        if temporary.exists():
+            temporary.unlink()
+
+        print(
+            f"[{session_name}] copying {source.name} "
+            f"({source_size / 1024**3:.1f} GiB)"
+        )
+        shutil.copy2(source, temporary)
+        if temporary.stat().st_size != source_size:
+            raise IOError(f"[{session_name}] Incomplete copy: {temporary}")
+        os.replace(temporary, destination)
+
+    print(f"[{session_name}] migration complete: {destination_rec}")
+
+
 def estimate_dredge_motion(
     sess: dict,
     preset: str = "dredge",
@@ -388,7 +486,7 @@ def estimate_dredge_motion(
             preset=preset,
             folder=motion_folder,
             overwrite=overwrite,
-            progress_bar=True,
+            progress_bar=False,
             n_jobs=n_jobs,
             chunk_duration=chunk_duration,
         )
@@ -585,7 +683,7 @@ def materialize_preprocessed_recordings(
             format="binary",
             n_jobs=n_jobs,
             chunk_duration=chunk_duration,
-            progress_bar=True,
+            progress_bar=False,
         )
         cache_manifest.write_text(
             json.dumps(
@@ -611,6 +709,58 @@ def materialize_preprocessed_recordings(
     sess["recordings"] = cached_recordings
     sess["preprocessed_folders"] = preprocessed_folders
     return sess
+
+
+def remove_preprocessed_recording(sess: dict, probe: str) -> None:
+    """Remove a completed probe's materialized signal and stale recording links."""
+    base_folder = Path(sess["base_folder"]).resolve()
+    preprocessed_root = (base_folder / "preprocessed").resolve()
+    folder = Path(sess["probes"][probe]["preprocessed_folder"]).resolve()
+    if folder.parent != preprocessed_root or folder.name != probe:
+        raise RuntimeError(f"Refusing to remove unsafe preprocessed path: {folder}")
+
+    # SpikeInterface sorting extractors register their recording in memory.
+    # Release the sorting first, otherwise its registered BinaryRecording can
+    # keep the raw cache file open on Windows after all computations finished.
+    sorting = sess.get("sortings", {}).pop(probe, None)
+    if sorting is not None and hasattr(sorting, "_recording"):
+        sorting._recording = None
+    del sorting
+
+    recording = sess.get("recordings", {}).pop(probe, None)
+    for segment in getattr(recording, "_recording_segments", []):
+        file_handle = getattr(segment, "file", None)
+        if file_handle is not None and not file_handle.closed:
+            file_handle.close()
+    del recording
+    gc.collect()
+
+    if folder.is_dir():
+        for attempt in range(10):
+            try:
+                shutil.rmtree(folder)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                gc.collect()
+                sleep(2)
+
+    if preprocessed_root.is_dir() and not any(preprocessed_root.iterdir()):
+        preprocessed_root.rmdir()
+
+    stale_recording_links = (
+        Path(sess["probes"][probe]["ks_folder"]) / "recording.json",
+        Path(sess["probes"][probe]["ks_folder"]) / "spikeinterface_recording.json",
+        Path(sess["probes"][probe]["analyzer_folder"]) / "recording.json",
+        Path(sess["probes"][probe]["analyzer_folder"]) / "recording.pickle",
+    )
+    for link in stale_recording_links:
+        if link.is_file():
+            link.unlink()
+
+    sess.get("preprocessed_folders", {}).pop(probe, None)
+    print(f"[{sess['session_name']} | {probe}] preprocessed recording removed")
 
 
 def run_kilosort4(
@@ -648,7 +798,7 @@ def run_kilosort4(
                 recording=recording,
                 folder=ks_folder,
                 remove_existing_folder=remove_existing_folder,
-                verbose=True,
+                verbose=False,
                 **params,
             )
 
@@ -749,7 +899,7 @@ def build_sorting_analyzers(
                 overwrite=overwrite,
                 n_jobs=n_jobs,
                 chunk_duration=chunk_duration,
-                progress_bar=True,
+                progress_bar=False,
             )
 
             if thresholds is None:
@@ -775,21 +925,21 @@ def build_sorting_analyzers(
                 ],
                 n_jobs=n_jobs,
                 chunk_duration=chunk_duration,
-                progress_bar=True,
+                progress_bar=False,
             )
             analyzer.compute(
                 "template_metrics",
                 metric_names=template_metric_names,
                 n_jobs=n_jobs,
                 chunk_duration=chunk_duration,
-                progress_bar=True,
+                progress_bar=False,
             )
             analyzer.compute(
                 "quality_metrics",
                 metric_names=quality_metric_names,
                 n_jobs=n_jobs,
                 chunk_duration=chunk_duration,
-                progress_bar=True,
+                progress_bar=False,
             )
 
             analyzer_folders[probe] = analyzer_folder
@@ -811,6 +961,7 @@ def export_alf(
     n_jobs: int = 1,
     chunk_duration: str = "1s",
     remove_existing: bool = True,
+    histology_source_root: Path | None = None,
 ) -> dict:
     """
     Export each SortingAnalyzer to IBL GUI format.
@@ -868,8 +1019,29 @@ def export_alf(
                 verbose=True,
                 n_jobs=n_jobs,
                 chunk_duration=chunk_duration,
-                progress_bar=True,
+                progress_bar=False,
             )
+
+            if histology_source_root is not None:
+                legacy_alf = (
+                    Path(histology_source_root)
+                    / sess["mouse"]
+                    / sess["date"]
+                    / "alf"
+                    / probe
+                )
+                copied_histology = []
+                for filename in (
+                    "channel_locations.json",
+                    "xyz_picks.json",
+                    "prev_alignments.json",
+                ):
+                    source = legacy_alf / filename
+                    if source.is_file():
+                        shutil.copy2(source, alf_folder / filename)
+                        copied_histology.append(filename)
+                if copied_histology:
+                    print(f"[{tag}] copied histology: {', '.join(copied_histology)}")
 
             print(f"[{tag}] done")
 
@@ -1128,6 +1300,75 @@ def robust_affine_fit(
     return a, b, residuals, inliers
 
 
+def align_behavior_candidate(
+    ephys_events,
+    behavior_events,
+    coarse_bin_size,
+    fine_match_max_diff_s,
+    outlier_sigma,
+    min_residual_tolerance_s,
+):
+    """Fit one behavior candidate to the ephys sync events."""
+    ephys_events = np.asarray(ephys_events, dtype=float)
+    behavior_events = np.asarray(behavior_events, dtype=float)
+    if behavior_events.size == 0:
+        raise ValueError("No bout start times")
+
+    tmax = int(
+        np.ceil(max(behavior_events[-1], ephys_events[-1]) / coarse_bin_size)
+    ) + 1
+    behavior_vector = np.zeros(tmax, dtype=float)
+    ephys_vector = np.zeros(tmax, dtype=float)
+    behavior_indices = (behavior_events / coarse_bin_size).astype(int)
+    ephys_indices = (ephys_events / coarse_bin_size).astype(int)
+    behavior_indices = behavior_indices[
+        (behavior_indices >= 0) & (behavior_indices < tmax)
+    ]
+    ephys_indices = ephys_indices[(ephys_indices >= 0) & (ephys_indices < tmax)]
+    behavior_vector[behavior_indices] = 1
+    ephys_vector[ephys_indices] = 1
+
+    xcorr = correlate_full(behavior_vector, ephys_vector)
+    lags = np.arange(-len(ephys_vector) + 1, len(behavior_vector))
+    coarse_shift_s = float(lags[np.argmax(xcorr)] * coarse_bin_size)
+    ephys_match_indices, behavior_match_indices = match_events_one_to_one(
+        ephys_events,
+        behavior_events,
+        shift_s=coarse_shift_s,
+        max_diff_s=fine_match_max_diff_s,
+    )
+    paired_x_all = ephys_events[ephys_match_indices]
+    paired_y_all = behavior_events[behavior_match_indices]
+    if len(paired_x_all) < 3:
+        raise ValueError("Not enough matched events for fine alignment")
+
+    a, b, residuals_all, inliers = robust_affine_fit(
+        paired_x_all,
+        paired_y_all,
+        outlier_sigma=outlier_sigma,
+        min_residual_tolerance_s=min_residual_tolerance_s,
+    )
+    paired_x = paired_x_all[inliers]
+    paired_y = paired_y_all[inliers]
+    residuals = residuals_all[inliers]
+    absolute_residuals = np.abs(residuals)
+    denominator = min(len(ephys_events), len(behavior_events))
+    return {
+        "a": float(a),
+        "b": float(b),
+        "paired_x_all": paired_x_all,
+        "paired_x": paired_x,
+        "paired_y": paired_y,
+        "rejected_count": int((~inliers).sum()),
+        "match_denominator": int(denominator),
+        "match_fraction": float(len(paired_x) / denominator),
+        "coarse_shift_s": coarse_shift_s,
+        "residual_median_s": float(np.median(absolute_residuals)),
+        "residual_p95_s": float(np.percentile(absolute_residuals, 95)),
+        "residual_max_s": float(np.max(absolute_residuals)),
+    }
+
+
 def compute_and_save_alignment(
     sess: dict,
     db_path,
@@ -1160,39 +1401,13 @@ def compute_and_save_alignment(
         raise FileNotFoundError(f"Behavior DB not found: {db_path}")
 
     df = pd.read_feather(db_path)
-    row = df[(df["Mouse_ID"] == mouse_ephys) & (df["Date"] == date_str)]
+    behavior_candidates = df[
+        (df["Mouse_ID"] == mouse_ephys) & (df["Date"] == date_str)
+    ]
 
-    if len(row) == 0:
+    if len(behavior_candidates) == 0:
         raise ValueError(f"No behavior entry found for {mouse_ephys} / {date_str}")
-
-    row = row.iloc[0]
-
-    bout_starts = np.asarray(row["Bout Start Times"], dtype=float)
-    if len(bout_starts) == 0:
-        raise ValueError("No bout start times found in behavior DB")
-
-    lick_rewarded = flatten_array_of_arrays(row["Times Rewarded Licks"])
-    lick_nonrewarded = flatten_array_of_arrays(row["Times Non Rewarded Licks"])
-    lick_invalid = flatten_array_of_arrays(row["Times Invalid Licks"])
-
-    lick_arrays = [lick_rewarded, lick_nonrewarded, lick_invalid]
-    lick_arrays = [x for x in lick_arrays if len(x) > 0]
-
-    if len(lick_arrays) > 0:
-        lick_times = np.sort(np.concatenate(lick_arrays))
-    else:
-        lick_times = np.array([], dtype=float)
-
-    sess["behavior"] = {
-        "bout_starts": bout_starts,
-        "lick_rewarded": lick_rewarded,
-        "lick_nonrewarded": lick_nonrewarded,
-        "lick_invalid": lick_invalid,
-        "lick_times": lick_times,
-        "date_str": date_str,
-    }
-
-    print(f"  behavior bouts: {len(bout_starts)}")
+    print(f"  behavior candidates: {len(behavior_candidates)}")
 
     alignment_results = {}
 
@@ -1225,53 +1440,94 @@ def compute_and_save_alignment(
         if len(ts_events) == 0:
             raise ValueError(f"[{tag}] No sync events detected on LF sync channel")
 
-        tmax = int(np.ceil(max(bout_starts[-1], ts_events[-1]) / coarse_bin_size)) + 1
+        fitted_candidates = []
+        for database_index, candidate_row in behavior_candidates.iterrows():
+            candidate_bouts = np.asarray(
+                candidate_row["Bout Start Times"], dtype=float
+            )
+            candidate_version = candidate_row.get("Version", None)
+            try:
+                fit = align_behavior_candidate(
+                    ts_events,
+                    candidate_bouts,
+                    coarse_bin_size=coarse_bin_size,
+                    fine_match_max_diff_s=fine_match_max_diff_s,
+                    outlier_sigma=outlier_sigma,
+                    min_residual_tolerance_s=min_residual_tolerance_s,
+                )
+            except Exception as error:
+                print(
+                    f"[{tag}] behavior candidate index={database_index}, "
+                    f"version={candidate_version}: rejected ({error})"
+                )
+                continue
+            residuals_ok = (
+                fit["residual_median_s"] <= max_median_abs_residual_s
+                and fit["residual_p95_s"] <= max_p95_abs_residual_s
+            )
+            fit["selection_score"] = (
+                int(residuals_ok),
+                fit["match_fraction"],
+                -fit["residual_p95_s"],
+                -fit["residual_median_s"],
+            )
+            fitted_candidates.append((database_index, candidate_row, fit))
+            print(
+                f"[{tag}] behavior candidate index={database_index}, "
+                f"version={candidate_version} | "
+                f"matches={len(fit['paired_x'])}/{fit['match_denominator']} "
+                f"({fit['match_fraction']:.1%}) | "
+                f"median={fit['residual_median_s'] * 1e3:.3f} ms | "
+                f"p95={fit['residual_p95_s'] * 1e3:.3f} ms"
+            )
 
-        v_beh = np.zeros(tmax, dtype=float)
-        v_eph = np.zeros(tmax, dtype=float)
+        if not fitted_candidates:
+            raise ValueError(f"[{tag}] No behavior candidate could be aligned")
 
-        beh_idx = (bout_starts / coarse_bin_size).astype(int)
-        eph_idx = (ts_events / coarse_bin_size).astype(int)
-
-        beh_idx = beh_idx[(beh_idx >= 0) & (beh_idx < tmax)]
-        eph_idx = eph_idx[(eph_idx >= 0) & (eph_idx < tmax)]
-
-        v_beh[beh_idx] = 1
-        v_eph[eph_idx] = 1
-
-        xcorr = correlate_full(v_beh, v_eph)
-        lags = np.arange(-len(v_eph) + 1, len(v_beh))
-        best_lag = lags[np.argmax(xcorr)] * coarse_bin_size
-
-        ephys_indices, behavior_indices = match_events_one_to_one(
-            ts_events,
-            bout_starts,
-            shift_s=best_lag,
-            max_diff_s=fine_match_max_diff_s,
+        database_index, row, fit = max(
+            fitted_candidates, key=lambda item: item[2]["selection_score"]
         )
-        paired_x_all = ts_events[ephys_indices]
-        paired_y_all = bout_starts[behavior_indices]
-
-        if len(paired_x_all) < 3:
-            raise ValueError(f"[{tag}] Not enough matched events for fine alignment")
-
-        a, b, residuals_all, inliers = robust_affine_fit(
-            paired_x_all,
-            paired_y_all,
-            outlier_sigma=outlier_sigma,
-            min_residual_tolerance_s=min_residual_tolerance_s,
+        behavior_version = row.get("Version", None)
+        if isinstance(behavior_version, np.generic):
+            behavior_version = behavior_version.item()
+        bout_starts = np.asarray(row["Bout Start Times"], dtype=float)
+        lick_rewarded = flatten_array_of_arrays(row["Times Rewarded Licks"])
+        lick_nonrewarded = flatten_array_of_arrays(row["Times Non Rewarded Licks"])
+        lick_invalid = flatten_array_of_arrays(row["Times Invalid Licks"])
+        lick_arrays = [
+            values
+            for values in (lick_rewarded, lick_nonrewarded, lick_invalid)
+            if len(values) > 0
+        ]
+        lick_times = (
+            np.sort(np.concatenate(lick_arrays)) if lick_arrays else np.array([])
         )
-        paired_x = paired_x_all[inliers]
-        paired_y = paired_y_all[inliers]
-        residuals = residuals_all[inliers]
-        rejected_count = int((~inliers).sum())
-
-        abs_residuals = np.abs(residuals)
-        residual_median_s = float(np.median(abs_residuals))
-        residual_p95_s = float(np.percentile(abs_residuals, 95))
-        residual_max_s = float(np.max(abs_residuals))
-        match_denominator = min(len(ts_events), len(bout_starts))
-        match_fraction = float(len(paired_x) / match_denominator)
+        sess["behavior"] = {
+            "bout_starts": bout_starts,
+            "lick_rewarded": lick_rewarded,
+            "lick_nonrewarded": lick_nonrewarded,
+            "lick_invalid": lick_invalid,
+            "lick_times": lick_times,
+            "date_str": date_str,
+            "database_index": int(database_index),
+            "version": behavior_version,
+        }
+        a = fit["a"]
+        b = fit["b"]
+        paired_x_all = fit["paired_x_all"]
+        paired_x = fit["paired_x"]
+        paired_y = fit["paired_y"]
+        rejected_count = fit["rejected_count"]
+        match_denominator = fit["match_denominator"]
+        match_fraction = fit["match_fraction"]
+        best_lag = fit["coarse_shift_s"]
+        residual_median_s = fit["residual_median_s"]
+        residual_p95_s = fit["residual_p95_s"]
+        residual_max_s = fit["residual_max_s"]
+        print(
+            f"[{tag}] selected behavior index={database_index}, "
+            f"version={behavior_version}, bouts={len(bout_starts)}"
+        )
         qc_reasons = []
         if match_fraction < min_match_fraction:
             qc_reasons.append(
@@ -1308,6 +1564,9 @@ def compute_and_save_alignment(
             "mouse": mouse_ephys,
             "date": date,
             "probe": probe,
+            "behavior_database_index": int(database_index),
+            "behavior_version": behavior_version,
+            "behavior_candidate_count": int(len(behavior_candidates)),
             "a": float(a),
             "b": float(b),
             "drift_ppm": float((a - 1.0) * 1e6),

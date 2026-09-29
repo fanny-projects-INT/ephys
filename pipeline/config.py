@@ -15,12 +15,21 @@ from spikeinterface.curation import bombcell_get_default_thresholds
 
 DATA_ROOT = Path("F:/coregistration_db")
 DB_PATH = Path("F:/coregistration_db/full_db_all_rigs.feather")
+# Legacy root used to migrate recordings and restore histology after ALF export.
+LEGACY_DATA_ROOT = Path(
+    r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db_old"
+)
+MIGRATE_LEGACY_RECORDINGS = True
 
 # Dataset selection. Mice and dates are processed in the order listed here.
 # Dates use the YYYY_MM_DD format used in session names.
 SESSIONS_BY_MOUSE = {
-    "VF087": [
-        "2026_07_17",
+    "VF074": [
+        "2026_03_25",
+        "2026_03_26",
+        "2026_03_31",
+        "2026_04_01",
+        "2026_04_02",
     ],
 }
 SESSION_LIST = [
@@ -30,9 +39,13 @@ SESSION_LIST = [
 ]
 
 # Completed Kilosort outputs to reuse, identified per session and probe.
-RESUME_AFTER_KILOSORT = set()
+RESUME_AFTER_KILOSORT = {
+    ("VF074_2026_03_25", "probe00"),
+}
 # Completed analyzers from the current pipeline version that can be reused.
-RESUME_AFTER_ANALYZER = set()
+RESUME_AFTER_ANALYZER = {
+    ("VF074_2026_03_25", "probe00"),
+}
 
 KS_PARAMS = get_default_sorter_params("kilosort4")
 
@@ -77,20 +90,21 @@ BOMBCELL_THRESHOLDS["mua"] = {
     # Minimum contamination supported at 90% confidence across 0.5-10 ms RP.
     "sliding_rp_violation": {"greater": None, "less": 0.1},
     "presence_ratio": {"greater": 0.5, "less": None},
-    "drift_ptp": {"greater": None, "less": 100},  # um
 }
 
-# Keep raw files for the first full run in the new environment. Remove them
-# only after the compressed recordings and all outputs have been verified.
-COMPRESS_KEEP_ORIGINAL = True
+# These are working copies migrated to F:/coregistration_db. Delete each copied
+# raw .bin after its compressed .cbin has been written successfully; the NAS
+# originals remain untouched.
+COMPRESS_KEEP_ORIGINAL = False
 KS_REMOVE_EXISTING_FOLDER = True
 
 # DREDge interpolation is materialized once and kept as the canonical corrected
-# recording used by Kilosort, analyzers, and later export/reload operations.
+# recording during processing. Remove it only after the complete probe succeeds.
+REMOVE_PREPROCESSED_AFTER_SUCCESS = True
 PREPROCESSED_CACHE_N_JOBS = 2
 PREPROCESSED_CACHE_CHUNK_DURATION = "1s"
 
-ANALYZER_N_JOBS = 2
+ANALYZER_N_JOBS = 1
 ANALYZER_CHUNK_DURATION = "1s"
 
 EXPORT_N_JOBS = 2

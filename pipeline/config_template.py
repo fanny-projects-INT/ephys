@@ -14,6 +14,9 @@ from spikeinterface.curation import bombcell_get_default_thresholds
 
 DATA_ROOT = Path("path/to/your/data")
 DB_PATH = DATA_ROOT / "your_db.feather"
+# Optional legacy root containing Rec/probeXX and alf/probeXX.
+LEGACY_DATA_ROOT = None
+MIGRATE_LEGACY_RECORDINGS = False
 
 # Dataset selection. Mice and dates are processed in the order listed here.
 # Dates use the YYYY_MM_DD format used in session names.
@@ -77,14 +80,14 @@ BOMBCELL_THRESHOLDS["mua"] = {
     # Minimum contamination supported at 90% confidence across 0.5-10 ms RP.
     "sliding_rp_violation": {"greater": None, "less": 0.1},
     "presence_ratio": {"greater": 0.5, "less": None},
-    "drift_ptp": {"greater": None, "less": 100},  # um
 }
 
 COMPRESS_KEEP_ORIGINAL = False
 KS_REMOVE_EXISTING_FOLDER = True
 
 # DREDge interpolation is materialized once and kept as the canonical corrected
-# recording used by Kilosort, analyzers, and later export/reload operations.
+# recording during processing. Remove it only after the complete probe succeeds.
+REMOVE_PREPROCESSED_AFTER_SUCCESS = True
 PREPROCESSED_CACHE_N_JOBS = 2
 PREPROCESSED_CACHE_CHUNK_DURATION = "1s"
 
