@@ -16,7 +16,8 @@ This pipeline runs the following steps for each session:
 7. Compute sorting analyzers
 8. Run Bombcell quality control using Sliding RP contamination
 9. Export results to ALF format (IBL compatible)
-10. Compute and save behavior / ephys alignment
+10. Compress and validate spike times/labels with spikepack
+11. Compute and save behavior / ephys alignment
 
 ---
 
@@ -125,6 +126,7 @@ preprocessed: temporary broadband recording corrected with DREDge
 sorting_analyzer: SpikeInterface analyzer outputs  
 bombcell: Bombcell QC outputs  
 alf: exported ALF files for IBL GUI  
+spikepack: compressed spike times/labels plus round-trip validation
 alignment_affine.json: full affine transform (a, b), residual metrics and QC status
 
 ---
@@ -183,6 +185,22 @@ The conversion pipeline accepts the same options, for example:
 
 python ephys_pipeline_convertion.py --session VF074_2026_03_25 --probe probe00
 
+Test spike-time compression separately on one already exported probe:
+
+```powershell
+python -m pip install git+https://github.com/int-brain-lab/spikepack.git
+python spikepack_trial.py `
+  "F:\coregistration_db\VF074\2026_04_02\alf\probe00" `
+  --output "F:\coregistration_db\VF074\2026_04_02\spikepack\probe00"
+```
+
+This leaves all original `.npy` files untouched. The script reloads the shard,
+verifies exact cluster IDs and the timing-error bound, and writes
+`validation.json`. Use
+`--quantization-us 50` for a conservative 25 us maximum error, or keep the IBL
+default of 100 us for a maximum error of 50 us. Re-running the same output
+requires the explicit `--overwrite` flag.
+
 ---
 
 ## Pipeline steps
@@ -219,6 +237,9 @@ run_bombcell
 
 export_alf  
 → Export to ALF format (IBL compatible)  
+
+compress_session_spikes
+→ Write `spikepack/probeXX` outside ALF and validate the complete round trip
 
 compute_and_save_alignment  
 → Compute alignment between behavior and ephys using LF sync channel  

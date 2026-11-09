@@ -14,6 +14,7 @@ neo==0.14.3
 spikeinterface @ git+https://github.com/SpikeInterface/spikeinterface.git@932ef0cb51791a3f92955142a5015e5b89f8b600
 
 iblapps @ git+https://github.com/int-brain-lab/iblapps.git@fb14ff01a77472a4332926be91f5250eb45e56bf
+spikepack @ git+https://github.com/int-brain-lab/spikepack.git@30ab06ff7794d89cab17cb54338db869ad90d036
 
 
 PyQt5==5.15.11

@@ -5,6 +5,7 @@ from config import (
     DB_PATH,
     LEGACY_DATA_ROOT,
     MIGRATE_LEGACY_RECORDINGS,
+    LEGACY_HISTOLOGY_EXCLUDED_MICE,
     SESSION_LIST,
     RESUME_AFTER_KILOSORT,
     RESUME_AFTER_ANALYZER,
@@ -24,6 +25,9 @@ from config import (
     ANALYZER_CHUNK_DURATION,
     EXPORT_N_JOBS,
     EXPORT_CHUNK_DURATION,
+    SPIKEPACK_ENABLED,
+    SPIKEPACK_QUANTIZATION_US,
+    SPIKEPACK_OVERWRITE,
     ALIGNMENT_PARAMS,
 )
 from utils import (
@@ -45,6 +49,7 @@ from utils import (
     export_alf,
     compute_and_save_alignment,
 )
+from spikepack_trial import compress_session_spikes
 
 
 if __name__ == "__main__":
@@ -148,9 +153,19 @@ if __name__ == "__main__":
                 n_jobs=EXPORT_N_JOBS,
                 chunk_duration=EXPORT_CHUNK_DURATION,
                 histology_source_root=(
-                    LEGACY_DATA_ROOT if args.convert_legacy else None
+                    LEGACY_DATA_ROOT
+                    if args.convert_legacy
+                    and session["mouse"] not in LEGACY_HISTOLOGY_EXCLUDED_MICE
+                    else None
                 ),
             )
+            if SPIKEPACK_ENABLED:
+                compress_session_spikes(
+                    session,
+                    quantization_us=SPIKEPACK_QUANTIZATION_US,
+                    overwrite=SPIKEPACK_OVERWRITE,
+                    stop_on_error=True,
+                )
             continue
 
         # Each probe completes this entire linear pipeline before the next one.
@@ -254,18 +269,31 @@ if __name__ == "__main__":
                 n_jobs=EXPORT_N_JOBS,
                 chunk_duration=EXPORT_CHUNK_DURATION,
                 histology_source_root=(
-                    LEGACY_DATA_ROOT if args.convert_legacy else None
+                    LEGACY_DATA_ROOT
+                    if args.convert_legacy
+                    and sess["mouse"] not in LEGACY_HISTOLOGY_EXCLUDED_MICE
+                    else None
                 ),
             )
 
-            # 9. Behavior/ephys alignment.
+            # 9. Compress exported spike times/labels outside the ALF folder and
+            #    validate timing fidelity plus exact cluster-ID reconstruction.
+            if SPIKEPACK_ENABLED:
+                compress_session_spikes(
+                    sess,
+                    quantization_us=SPIKEPACK_QUANTIZATION_US,
+                    overwrite=SPIKEPACK_OVERWRITE,
+                    stop_on_error=True,
+                )
+
+            # 10. Behavior/ephys alignment.
             compute_and_save_alignment(
                 sess,
                 db_path=DB_PATH,
                 **ALIGNMENT_PARAMS,
             )
 
-            # 10. The large corrected signal is only a working file. Once all
+            # 11. The large corrected signal is only a working file. Once all
             #     final outputs exist, keep the analyzer recordingless and free
             #     the preprocessed disk space.
             if REMOVE_PREPROCESSED_AFTER_SUCCESS:

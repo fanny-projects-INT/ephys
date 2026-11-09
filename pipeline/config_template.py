@@ -17,6 +17,7 @@ DB_PATH = DATA_ROOT / "your_db.feather"
 # Optional legacy root containing Rec/probeXX and alf/probeXX.
 LEGACY_DATA_ROOT = None
 MIGRATE_LEGACY_RECORDINGS = False
+LEGACY_HISTOLOGY_EXCLUDED_MICE = set()
 
 # Dataset selection. Mice and dates are processed in the order listed here.
 # Dates use the YYYY_MM_DD format used in session names.
@@ -96,6 +97,12 @@ ANALYZER_CHUNK_DURATION = "1s"
 
 EXPORT_N_JOBS = 2
 EXPORT_CHUNK_DURATION = "1s"
+
+# Compress the exported spike times and cluster labels into a separate
+# session/spikepack/probeXX shard, then validate the complete round trip.
+SPIKEPACK_ENABLED = True
+SPIKEPACK_QUANTIZATION_US = 100
+SPIKEPACK_OVERWRITE = True
 
 # Behavior/ephys alignment. SYNC_LINE is the zero-based digital line in the
 # SpikeGLX sync word; adapt it to the rig wiring.

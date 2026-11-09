@@ -20,15 +20,13 @@ LEGACY_DATA_ROOT = Path(
     r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db_old"
 )
 MIGRATE_LEGACY_RECORDINGS = True
+# VF074 has duplicated legacy xyz files that are not session-specific histology.
+LEGACY_HISTOLOGY_EXCLUDED_MICE = {"VF074"}
 
 # Dataset selection. Mice and dates are processed in the order listed here.
 # Dates use the YYYY_MM_DD format used in session names.
 SESSIONS_BY_MOUSE = {
     "VF074": [
-        "2026_03_25",
-        "2026_03_26",
-        "2026_03_31",
-        "2026_04_01",
         "2026_04_02",
     ],
 }
@@ -39,13 +37,9 @@ SESSION_LIST = [
 ]
 
 # Completed Kilosort outputs to reuse, identified per session and probe.
-RESUME_AFTER_KILOSORT = {
-    ("VF074_2026_03_25", "probe00"),
-}
+RESUME_AFTER_KILOSORT = set()
 # Completed analyzers from the current pipeline version that can be reused.
-RESUME_AFTER_ANALYZER = {
-    ("VF074_2026_03_25", "probe00"),
-}
+RESUME_AFTER_ANALYZER = set()
 
 KS_PARAMS = get_default_sorter_params("kilosort4")
 
@@ -109,6 +103,12 @@ ANALYZER_CHUNK_DURATION = "1s"
 
 EXPORT_N_JOBS = 2
 EXPORT_CHUNK_DURATION = "1s"
+
+# Compress the exported spike times and cluster labels into a separate
+# session/spikepack/probeXX shard, then validate the complete round trip.
+SPIKEPACK_ENABLED = True
+SPIKEPACK_QUANTIZATION_US = 100
+SPIKEPACK_OVERWRITE = True
 
 # Behavior/ephys alignment. SYNC_LINE is the zero-based digital line in the
 # SpikeGLX sync word (line 6 for the current rig).

@@ -230,6 +230,7 @@ def build_paths(session_name: str, data_root: Path) -> dict:
     rec_root = base_folder / "rec"
     ks_root = base_folder / "ks"
     alf_root = base_folder / "alf"
+    spikepack_root = base_folder / "spikepack"
     analyzer_root = base_folder / "sorting_analyzer"
     bombcell_root = base_folder / "bombcell"
     motion_root = base_folder / "motion"
@@ -249,6 +250,7 @@ def build_paths(session_name: str, data_root: Path) -> dict:
         rec_folder = rec_root / p
         ks_folder = ks_root / p
         alf_folder = alf_root / p
+        spikepack_folder = spikepack_root / p
         analyzer_folder = analyzer_root / p
         bombcell_folder = bombcell_root / p
         motion_folder = motion_root / p
@@ -265,6 +267,7 @@ def build_paths(session_name: str, data_root: Path) -> dict:
             "rec_folder": rec_folder,
             "ks_folder": ks_folder,
             "alf_folder": alf_folder,
+            "spikepack_folder": spikepack_folder,
             "analyzer_folder": analyzer_folder,
             "bombcell_folder": bombcell_folder,
             "motion_folder": motion_folder,
@@ -284,6 +287,7 @@ def build_paths(session_name: str, data_root: Path) -> dict:
         "rec_folder": p0["rec_folder"],
         "ks_folder": p0["ks_folder"],
         "alf_folder": p0["alf_folder"],
+        "spikepack_folder": p0["spikepack_folder"],
         "analyzer_folder": p0["analyzer_folder"],
         "bombcell_folder": p0["bombcell_folder"],
         "shift_path": shift_path,
@@ -452,14 +456,33 @@ def migrate_legacy_recordings(
 
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_name(destination.name + ".copying")
-        if temporary.exists():
+
+        copied_size = temporary.stat().st_size if temporary.exists() else 0
+        if copied_size > source_size:
             temporary.unlink()
+            copied_size = 0
 
         print(
             f"[{session_name}] copying {source.name} "
             f"({source_size / 1024**3:.1f} GiB)"
+            + (
+                f" from {copied_size / 1024**3:.1f} GiB"
+                if copied_size
+                else ""
+            )
         )
-        shutil.copy2(source, temporary)
+        # Copy explicitly in modest chunks. This is more reliable for large SMB
+        # files on Windows than shutil.copy2(), and preserves a partial transfer
+        # so an interrupted migration can continue instead of starting over.
+        with source.open("rb") as source_file:
+            source_file.seek(copied_size)
+            with temporary.open("ab" if copied_size else "wb") as destination_file:
+                while True:
+                    chunk = source_file.read(16 * 1024**2)
+                    if not chunk:
+                        break
+                    destination_file.write(chunk)
+        shutil.copystat(source, temporary)
         if temporary.stat().st_size != source_size:
             raise IOError(f"[{session_name}] Incomplete copy: {temporary}")
         os.replace(temporary, destination)
