@@ -1,0 +1,4 @@
+numpy==2.4.6
+pandas==2.3.3
+zarr==3.1.6
+spikepack[zarr] @ git+https://github.com/int-brain-lab/spikepack.git@30ab06ff7794d89cab17cb54338db869ad90d036

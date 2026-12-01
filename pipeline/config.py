@@ -1,15 +1,16 @@
 import os
+from pathlib import Path
 
 # These limits must be set before importing SpikeInterface/NumPy so that
 # spawned analyzer workers inherit valid thread counts.
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
+os.environ.setdefault("NUMBA_CACHE_DIR", str(Path(__file__).resolve().parent / ".numba_cache"))
 
 # Keep tqdm progress bars readable in PowerShell, including in spawned workers.
 os.environ.setdefault("TQDM_NCOLS", "100")
 os.environ.setdefault("TQDM_MININTERVAL", "2")
 
-from pathlib import Path
 from spikeinterface.sorters import get_default_sorter_params
 from spikeinterface.curation import bombcell_get_default_thresholds
 

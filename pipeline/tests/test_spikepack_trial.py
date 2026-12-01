@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from pipeline_utils import compress_alf_spikes, load_alf_spikes, select_good_spikes
+from spikepack_worker import compress_alf_spikes, load_alf_spikes, select_good_spikes
 
 
 def test_load_alf_spikes_rejects_unsorted_times(tmp_path: Path):

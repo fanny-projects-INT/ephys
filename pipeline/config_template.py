@@ -4,6 +4,7 @@ from pathlib import Path
 # Limit native-library threads before importing SpikeInterface/NumPy.
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
+os.environ.setdefault("NUMBA_CACHE_DIR", str(Path(__file__).resolve().parent / ".numba_cache"))
 
 # Keep tqdm progress bars readable in PowerShell, including in spawned workers.
 os.environ.setdefault("TQDM_NCOLS", "100")

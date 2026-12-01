@@ -31,6 +31,14 @@ Install dependencies:
 
 pip install -r requirements.txt
 
+SpikeInterface in `ephy_env` uses Zarr 2. Spikepack needs Zarr 3, so its
+compression runs in a small separate environment:
+
+```powershell
+python -m venv .venv-spikepack
+.\.venv-spikepack\Scripts\python.exe -m pip install -r requirements-spikepack.txt
+```
+
 ---
 
 ## Configuration
@@ -196,6 +204,7 @@ in `spikepack/probeXX.zarr`. Configure it with `SPIKEPACK_QUANTIZATION_US`,
 (including the `TEST_2026_12_01` command above) creates
 `TEST/2026_12_01/spikepack/probe00.zarr` locally on D: and publishes it to
 the same relative path on the NAS after the session succeeds.
+The pipeline invokes `spikepack_worker.py` with `.venv-spikepack` automatically.
 
 ---
 

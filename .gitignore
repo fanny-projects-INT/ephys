@@ -153,6 +153,8 @@ activemq-data/
 .env
 .envrc
 .venv
+.venv-spikepack/
+.numba_cache/
 env/
 venv/
 ENV/
