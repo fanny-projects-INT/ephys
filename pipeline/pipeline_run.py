@@ -1,11 +1,13 @@
 import argparse
+import hashlib
+import os
+import shutil
+from pathlib import Path
 
 from config import (
     DATA_ROOT,
     DB_PATH,
-    LEGACY_DATA_ROOT,
-    MIGRATE_LEGACY_RECORDINGS,
-    LEGACY_HISTOLOGY_EXCLUDED_MICE,
+    NAS_DATA_ROOT,
     SESSION_LIST,
     RESUME_AFTER_KILOSORT,
     RESUME_AFTER_ANALYZER,
@@ -27,11 +29,12 @@ from config import (
     EXPORT_CHUNK_DURATION,
     SPIKEPACK_ENABLED,
     SPIKEPACK_QUANTIZATION_US,
+    SPIKEPACK_ZARR_CHUNK_SIZE,
+    SPIKEPACK_GOOD_ONLY,
     SPIKEPACK_OVERWRITE,
     ALIGNMENT_PARAMS,
 )
-from utils import (
-    migrate_legacy_recordings,
+from pipeline_utils import (
     build_paths,
     compress_recordings,
     load_recordings,
@@ -48,17 +51,92 @@ from utils import (
     run_bombcell,
     export_alf,
     compute_and_save_alignment,
+    compress_session_spikes,
 )
-from spikepack_trial import compress_session_spikes
+
+RESULT_DIRS = ("alf", "spikepack", "ks", "sorting_analyzer", "bombcell", "motion", "shift")
+
+
+def _digest(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(16 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _copy_verified(source: Path, destination: Path) -> None:
+    if destination.is_file() and destination.stat().st_size == source.stat().st_size:
+        if _digest(destination) == _digest(source):
+            return
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    temporary = destination.with_name(destination.name + ".copying")
+    if temporary.exists():
+        temporary.unlink()
+    with source.open("rb") as src, temporary.open("wb") as dst:
+        shutil.copyfileobj(src, dst, length=16 * 1024 * 1024)
+    if temporary.stat().st_size != source.stat().st_size or _digest(temporary) != _digest(source):
+        raise IOError(f"Copy verification failed: {source} -> {temporary}")
+    os.replace(temporary, destination)
+
+
+def _session(root: Path, name: str) -> Path:
+    mouse, date = name.split("_", 1)
+    return root / mouse / date
+
+
+def stage_recordings(name: str, nas_root: Path, local_root: Path) -> None:
+    source_session = _session(nas_root, name)
+    source = next((p for p in (source_session / "rec", source_session / "Rec") if p.is_dir()), None)
+    if source is None:
+        raise FileNotFoundError(f"NAS recording folder missing: {source_session / 'rec'}")
+    destination = _session(local_root, name) / "rec"
+    files = [p for p in source.rglob("*") if p.is_file()]
+    if not files:
+        raise FileNotFoundError(f"No recording files in {source}")
+    destination.mkdir(parents=True, exist_ok=True)
+    bytes_needed = sum(
+        path.stat().st_size
+        for path in files
+        if not (destination / path.relative_to(source)).is_file()
+    )
+    free = shutil.disk_usage(destination).free
+    if bytes_needed > free:
+        raise OSError(
+            f"[{name}] Not enough local space: {bytes_needed / 2**30:.1f} GiB "
+            f"needed, {free / 2**30:.1f} GiB free on {local_root}"
+        )
+    for path in files:
+        target = destination / path.relative_to(source)
+        if path.name.endswith((".ap.bin", ".lf.bin")):
+            if target.with_suffix(".cbin").is_file() and target.with_suffix(".ch").is_file():
+                continue
+            if path.with_suffix(".cbin").is_file() and path.with_suffix(".ch").is_file():
+                continue
+        _copy_verified(path, target)
+    print(f"[{name}] NAS recordings staged on {local_root}")
+
+
+def publish_results(name: str, local_root: Path, nas_root: Path) -> None:
+    source = _session(local_root, name)
+    destination = _session(nas_root, name)
+    files = []
+    for folder_name in RESULT_DIRS:
+        folder = source / folder_name
+        if folder.is_dir():
+            files.extend(path for path in folder.rglob("*") if path.is_file())
+    shift_file = source / "shift.txt"
+    if shift_file.is_file():
+        files.append(shift_file)
+    if not files:
+        raise FileNotFoundError(f"No results to publish in {source}")
+    for path in files:
+        _copy_verified(path, destination / path.relative_to(source))
+    print(f"[{name}] {len(files)} result files verified on NAS: {destination}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Neuropixels processing pipeline")
-    parser.add_argument(
-        "--convert-legacy",
-        action="store_true",
-        help=argparse.SUPPRESS,
-    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--alignment-only",
@@ -103,17 +181,7 @@ if __name__ == "__main__":
         selected_sessions = [name for name in SESSION_LIST if name in args.session]
 
     for session_name in selected_sessions:
-        if (
-            args.convert_legacy
-            and MIGRATE_LEGACY_RECORDINGS
-            and LEGACY_DATA_ROOT is not None
-            and not (args.alignment_only or args.analyzer_only or args.export_only)
-        ):
-            migrate_legacy_recordings(
-                session_name,
-                legacy_data_root=LEGACY_DATA_ROOT,
-                data_root=DATA_ROOT,
-            )
+        stage_recordings(session_name, NAS_DATA_ROOT, DATA_ROOT)
 
         session = build_paths(session_name, data_root=DATA_ROOT)
 
@@ -140,6 +208,7 @@ if __name__ == "__main__":
                 db_path=DB_PATH,
                 **ALIGNMENT_PARAMS,
             )
+            publish_results(session_name, DATA_ROOT, NAS_DATA_ROOT)
             continue
 
         if args.export_only:
@@ -152,20 +221,18 @@ if __name__ == "__main__":
                 stop_on_error=True,
                 n_jobs=EXPORT_N_JOBS,
                 chunk_duration=EXPORT_CHUNK_DURATION,
-                histology_source_root=(
-                    LEGACY_DATA_ROOT
-                    if args.convert_legacy
-                    and session["mouse"] not in LEGACY_HISTOLOGY_EXCLUDED_MICE
-                    else None
-                ),
+                histology_source_root=NAS_DATA_ROOT,
             )
             if SPIKEPACK_ENABLED:
                 compress_session_spikes(
                     session,
                     quantization_us=SPIKEPACK_QUANTIZATION_US,
+                    chunk_size=SPIKEPACK_ZARR_CHUNK_SIZE,
+                    good_only=SPIKEPACK_GOOD_ONLY,
                     overwrite=SPIKEPACK_OVERWRITE,
                     stop_on_error=True,
                 )
+            publish_results(session_name, DATA_ROOT, NAS_DATA_ROOT)
             continue
 
         # Each probe completes this entire linear pipeline before the next one.
@@ -268,12 +335,7 @@ if __name__ == "__main__":
                 stop_on_error=True,
                 n_jobs=EXPORT_N_JOBS,
                 chunk_duration=EXPORT_CHUNK_DURATION,
-                histology_source_root=(
-                    LEGACY_DATA_ROOT
-                    if args.convert_legacy
-                    and sess["mouse"] not in LEGACY_HISTOLOGY_EXCLUDED_MICE
-                    else None
-                ),
+                histology_source_root=NAS_DATA_ROOT,
             )
 
             # 9. Compress exported spike times/labels outside the ALF folder and
@@ -282,6 +344,8 @@ if __name__ == "__main__":
                 compress_session_spikes(
                     sess,
                     quantization_us=SPIKEPACK_QUANTIZATION_US,
+                    chunk_size=SPIKEPACK_ZARR_CHUNK_SIZE,
+                    good_only=SPIKEPACK_GOOD_ONLY,
                     overwrite=SPIKEPACK_OVERWRITE,
                     stop_on_error=True,
                 )
@@ -298,3 +362,4 @@ if __name__ == "__main__":
             #     the preprocessed disk space.
             if REMOVE_PREPROCESSED_AFTER_SUCCESS:
                 remove_preprocessed_recording(sess, probe)
+        publish_results(session_name, DATA_ROOT, NAS_DATA_ROOT)

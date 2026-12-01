@@ -317,6 +317,48 @@ def run_official_alignment(*, features_path: Path, xyz_picks_path: Path,
     return metadata
 
 
+def run_batch(*, data_root: Path, recordings: list[str], neuropixel_version: int = 1,
+              n_snippets: int = 5, duration_ap: float = 5, duration_lf: float = 25,
+              n_jobs: int = 1, overwrite: bool = False) -> dict:
+    """Compute features and histology proposals for explicitly selected probes."""
+    results = {}
+    failures = {}
+    for item in dict.fromkeys(recordings):
+        try:
+            session, probe = item.split("/", 1)
+            mouse, date = session.split("_", 1)
+            if probe not in ("probe00", "probe01"):
+                raise ValueError("probe must be probe00 or probe01")
+            base = data_root / mouse / date
+            rec = base / "rec" / probe
+            if not rec.is_dir():
+                rec = base / "Rec" / probe
+            hist = base / "alf" / probe
+            picks = hist / "xyz_picks.json"
+            locations = hist / "channel_locations.json"
+            for path in (rec, picks, locations):
+                if not path.exists():
+                    raise FileNotFoundError(path)
+            output = base / "auto_alignment" / probe
+            name = f"{session}_{probe}"
+            feature_result = compute_features(
+                rec_folder=rec, output_folder=output, name=name,
+                neuropixel_version=neuropixel_version, n_snippets=n_snippets,
+                duration_ap=duration_ap, duration_lf=duration_lf,
+                n_jobs=n_jobs, overwrite=overwrite,
+            )
+            alignment_result = run_official_alignment(
+                features_path=output / "channel_features.pqt",
+                xyz_picks_path=picks, current_channel_locations_path=locations,
+                output_folder=output, overwrite=overwrite,
+            )
+            results[item] = {"features": feature_result, "alignment": alignment_result}
+        except Exception as exc:
+            failures[item] = str(exc)
+            print(f"ERROR {item}: {exc}")
+    return {"completed": results, "failed": failures}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="IBL channel features and official auto-alignment")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -338,13 +380,30 @@ def main() -> int:
     align.add_argument("--current-alignment", type=Path, dest="current_alignment_path")
     align.add_argument("--output-folder", type=Path)
     align.add_argument("--overwrite", action="store_true")
+    batch = commands.add_parser("batch", help="Run features and alignment for selected recordings")
+    batch.add_argument("--data-root", required=True, type=Path)
+    batch.add_argument("--recording", required=True, action="append",
+                       help="SESSION/probeXX; repeat for each recording")
+    batch.add_argument("--neuropixel-version", type=int, choices=(1, 2), default=1)
+    batch.add_argument("--n-snippets", type=int, default=5)
+    batch.add_argument("--duration-ap", type=float, default=5)
+    batch.add_argument("--duration-lf", type=float, default=25)
+    batch.add_argument("--n-jobs", type=int, default=1)
+    batch.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
     if args.command == "features":
         result = compute_features(**{key: value for key, value in vars(args).items() if key != "command"})
-    else:
+    elif args.command == "align":
         result = run_official_alignment(**{key: value for key, value in vars(args).items() if key != "command"})
+    else:
+        result = run_batch(
+            data_root=args.data_root, recordings=args.recording,
+            neuropixel_version=args.neuropixel_version, n_snippets=args.n_snippets,
+            duration_ap=args.duration_ap, duration_lf=args.duration_lf,
+            n_jobs=args.n_jobs, overwrite=args.overwrite,
+        )
     print(json.dumps(result, indent=2, default=str))
-    return 0
+    return 1 if args.command == "batch" and result["failed"] else 0
 
 
 if __name__ == "__main__":

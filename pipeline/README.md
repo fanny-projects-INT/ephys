@@ -16,7 +16,7 @@ This pipeline runs the following steps for each session:
 7. Compute sorting analyzers
 8. Run Bombcell quality control using Sliding RP contamination
 9. Export results to ALF format (IBL compatible)
-10. Compress and validate spike times/labels with spikepack
+10. Compress and validate spike times/labels with spikepack + Zarr
 11. Compute and save behavior / ephys alignment
 
 ---
@@ -42,10 +42,9 @@ cp config_template.py config.py
 Then edit it:
 
 from pathlib import Path
-DATA_ROOT = Path(r"F:\Data_Mice_IBL")
-DB_PATH = Path(r"F:\Data_Mice_IBL\full_db_all_rigs.feather")
-LEGACY_DATA_ROOT = Path(r"\\server\share\legacy_coregistration_db")
-MIGRATE_LEGACY_RECORDINGS = True
+NAS_DATA_ROOT = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db")
+DATA_ROOT = Path(r"D:\coregistration_db")
+DB_PATH = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\data\database\full_db_all_rigs.feather")
 
 SESSIONS_BY_MOUSE = {
     "VF087": ["2026_07_10", "2026_07_11"],
@@ -77,15 +76,6 @@ EXPORT_CHUNK_DURATION = "1s"
 ## Data structure
 
 Only the rec/ folder is required at the beginning. All other folders are created automatically.
-
-For legacy sessions, `ephys_pipeline_convertion.py` first copies only `Rec/` from
-`LEGACY_DATA_ROOT` to `DATA_ROOT`. Complete files are skipped on reruns, and
-old `KS`, `Brainreg`, and ALF processing outputs are not migrated. The three
-histology JSON files are copied separately into the newly exported ALF.
-Raw `.bin` files already converted locally to a complete `.cbin`/`.ch` pair
-are also treated as migrated and are not copied from the NAS again.
-When both formats exist in the legacy source itself, only the compressed pair
-is migrated.
 
 ```
 DATA_ROOT/
@@ -126,7 +116,7 @@ preprocessed: temporary broadband recording corrected with DREDge
 sorting_analyzer: SpikeInterface analyzer outputs  
 bombcell: Bombcell QC outputs  
 alf: exported ALF files for IBL GUI  
-spikepack: compressed spike times/labels plus round-trip validation
+spikepack: chunked Zarr spike times/labels plus round-trip validation
 alignment_affine.json: full affine transform (a, b), residual metrics and QC status
 
 ---
@@ -157,49 +147,40 @@ SESSIONS_BY_MOUSE = {
     "VF088": ["2026_07_12"],
 }
 
-Process normal recordings already organized under `DATA_ROOT`:
+Copy recordings from the NAS, process them on D:, and publish completed results back to the NAS:
 
-python ephys_pipeline.py
+python pipeline_run.py --session VF074_2026_04_02
 
-Migrate and process old recordings from `LEGACY_DATA_ROOT`:
-
-python ephys_pipeline_convertion.py
+Set `NAS_DATA_ROOT`, `DATA_ROOT`, and `DB_PATH` in `config.py` first. The pipeline
+copies `rec/` (or `Rec/`) to `DATA_ROOT`, runs there, then
+copies completed outputs (`alf`, `spikepack`, `ks`, `sorting_analyzer`,
+`bombcell`, `motion`, `shift`, and `shift.txt` when present) back to the matching NAS session.
+It does not copy local `rec/` or `preprocessed/` back, or delete local results.
+Each copied file is verified with SHA-256 before replacing its NAS destination.
+An interrupted copy leaves a `.copying` file and can be retried. The behavior
+database is read from `DB_PATH`. Keep sufficient
+free space on D: for both the recordings and the temporary corrected signal.
 
 Recompute alignment only (without rerunning preprocessing or Kilosort):
 
-python ephys_pipeline.py --alignment-only
+python pipeline_run.py --alignment-only
 
 Rebuild analyzers from existing Kilosort outputs:
 
-python ephys_pipeline.py --analyzer-only
+python pipeline_run.py --analyzer-only
 
 Validate and export analyzers produced by the current pipeline version:
 
-python ephys_pipeline.py --export-only
+python pipeline_run.py --export-only
 
 Restrict any mode to one configured session and/or probe:
 
-python ephys_pipeline.py --export-only --session VF087_2026_07_15 --probe probe00
+python pipeline_run.py --export-only --session VF087_2026_07_15 --probe probe00
 
-The conversion pipeline accepts the same options, for example:
-
-python ephys_pipeline_convertion.py --session VF074_2026_03_25 --probe probe00
-
-Test spike-time compression separately on one already exported probe:
-
-```powershell
-python -m pip install git+https://github.com/int-brain-lab/spikepack.git
-python spikepack_trial.py `
-  "F:\coregistration_db\VF074\2026_04_02\alf\probe00" `
-  --output "F:\coregistration_db\VF074\2026_04_02\spikepack\probe00"
-```
-
-This leaves all original `.npy` files untouched. The script reloads the shard,
-verifies exact cluster IDs and the timing-error bound, and writes
-`validation.json`. Use
-`--quantization-us 50` for a conservative 25 us maximum error, or keep the IBL
-default of 100 us for a maximum error of 50 us. Re-running the same output
-requires the explicit `--overwrite` flag.
+Spikepack compression runs after ALF export. It preserves the original ALF
+arrays, validates cluster IDs and timing accuracy, and writes `validation.json`
+in `spikepack/probeXX.zarr`. Configure it with `SPIKEPACK_QUANTIZATION_US`,
+`SPIKEPACK_GOOD_ONLY`, and `SPIKEPACK_OVERWRITE` in `config.py`.
 
 ---
 
@@ -239,7 +220,7 @@ export_alf
 → Export to ALF format (IBL compatible)  
 
 compress_session_spikes
-→ Write `spikepack/probeXX` outside ALF and validate the complete round trip
+→ Write chunked `spikepack/probeXX.zarr` outside ALF and validate the round trip
 
 compute_and_save_alignment  
 → Compute alignment between behavior and ephys using LF sync channel  
@@ -249,6 +230,55 @@ compute_and_save_alignment
 ---
 
 ## Notes
+
+### Share raw snippets for ibleatools
+
+With Python 3.12+, create a separate environment for snippet extraction:
+
+```powershell
+python -m venv .venv-snippets
+.\.venv-snippets\Scripts\python.exe -m pip install git+https://github.com/int-brain-lab/ibleatools h5py
+```
+
+Select only sessions whose probes have completed and visually reviewed histology
+auto-alignment. The standalone script reads each probe's SpikeGLX AP file under
+`rec/probeXX`, its `auto_alignment/probeXX/channel_locations.proposed.json`,
+and its `alf/probeXX/xyz_picks.json`. When the auto-alignment's absolute
+descriptive offset exceeds 750 um, it uses the original
+`alf/probeXX/channel_locations.json` instead. Change this guard with
+`--max-offset-um`. It skips probes without a completed
+`alignment_proposal.json`. Review `auto_alignment/probeXX/alignment_comparison.png`
+before extraction; the proposal metadata marks these results `review_required`.
+First extract one recording and review its INFO
+log, then rerun without `--first` to append the remaining recordings:
+
+```powershell
+.\.venv-snippets\Scripts\python.exe extract_snippets.py --data-root "D:\coregistration_db" --session VF087_2026_07_08 --output "D:\snippets\aligned.h5" --first
+.\.venv-snippets\Scripts\python.exe extract_snippets.py --data-root "D:\coregistration_db" --session VF087_2026_07_08 --output "D:\snippets\aligned.h5"
+```
+
+Repeat `--session` for further aligned sessions. Logs are saved in
+`<output parent>/snippet_logs/`. Completed recording names in the HDF5 file
+are skipped on rerun. A probe with multiple AP runs needs an explicit choice
+of run before using this script.
+
+To select individual probes from different sessions, repeat `--recording`
+instead of `--session`:
+
+```powershell
+.\.venv-snippets\Scripts\python.exe extract_snippets.py --data-root "D:\coregistration_db" --recording VF087_2026_07_08/probe00 --recording VF088_2026_07_12/probe01 --output "D:\snippets\aligned.h5"
+```
+
+Run feature extraction and histology auto-alignment for an explicit batch:
+
+```powershell
+.\.venv-snippets\Scripts\python.exe auto_alignment.py batch --data-root "D:\coregistration_db" --recording VF087_2026_07_08/probe00 --recording VF088_2026_07_12/probe01
+```
+
+This writes each proposal under `<session>/auto_alignment/probeXX/` on D:.
+Each selected probe needs its AP/LF recording pair and
+`alf/probeXX/{xyz_picks,channel_locations}.json`. Failures are reported per
+recording, and the command exits with an error if any selection fails.
 
 - Supports probe00 and probe01  
 - Works with compressed (.cbin) files  
@@ -261,10 +291,8 @@ compute_and_save_alignment
   during DREDge, Kilosort, analyzer computation and ALF export, then removed
   only after the full probe and alignment succeed. A later analyzer rebuild
   requiring traces will regenerate it.
-- When `LEGACY_DATA_ROOT` is configured, `channel_locations.json`,
-  `xyz_picks.json`, and `prev_alignments.json` are copied directly from the
-  matching legacy `alf/probeXX` into the new ALF after export. No additional
-  histology folder is created.
+- `channel_locations.json`, `xyz_picks.json`, and `prev_alignments.json` are
+  copied from the matching NAS `alf/probeXX` into the new ALF after export.
 - If the behavior database contains several rows for the same mouse and date,
   every candidate is aligned to the ephys sync events. The candidate with
   valid residuals and the highest match fraction is selected automatically;
@@ -274,7 +302,7 @@ compute_and_save_alignment
   while testing refractory periods from 0.5 to 10 ms; units must be below 10%
   contamination.
 - Every analyzer must contain this metric. An incompatible analyzer is rejected
-  and must be rebuilt with `python ephys_pipeline.py --analyzer-only`.
+  and must be rebuilt with `python pipeline_run.py --analyzer-only`.
 - Alignment uses LF sync channel  
 - Alignment assumes same mouse name in behavior DB and ephys folder  
 - Outputs can be overwritten depending on parameters  

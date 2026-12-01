@@ -13,16 +13,9 @@ from pathlib import Path
 from spikeinterface.sorters import get_default_sorter_params
 from spikeinterface.curation import bombcell_get_default_thresholds
 
-DATA_ROOT = Path("F:/coregistration_db")
-DB_PATH = Path("F:/coregistration_db/full_db_all_rigs.feather")
-# Legacy root used to migrate recordings and restore histology after ALF export.
-LEGACY_DATA_ROOT = Path(
-    r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db_old"
-)
-MIGRATE_LEGACY_RECORDINGS = True
-# VF074 has duplicated legacy xyz files that are not session-specific histology.
-LEGACY_HISTOLOGY_EXCLUDED_MICE = {"VF074"}
-
+DATA_ROOT = Path("D:/coregistration_db")
+NAS_DATA_ROOT = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db")
+DB_PATH = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\data\database\full_db_all_rigs.feather")
 # Dataset selection. Mice and dates are processed in the order listed here.
 # Dates use the YYYY_MM_DD format used in session names.
 SESSIONS_BY_MOUSE = {
@@ -86,7 +79,7 @@ BOMBCELL_THRESHOLDS["mua"] = {
     "presence_ratio": {"greater": 0.5, "less": None},
 }
 
-# These are working copies migrated to F:/coregistration_db. Delete each copied
+# These are working copies on D:/coregistration_db. Delete each copied
 # raw .bin after its compressed .cbin has been written successfully; the NAS
 # originals remain untouched.
 COMPRESS_KEEP_ORIGINAL = False
@@ -105,9 +98,12 @@ EXPORT_N_JOBS = 2
 EXPORT_CHUNK_DURATION = "1s"
 
 # Compress the exported spike times and cluster labels into a separate
-# session/spikepack/probeXX shard, then validate the complete round trip.
+# session/spikepack/probeXX.zarr store, then validate the complete round trip.
 SPIKEPACK_ENABLED = True
 SPIKEPACK_QUANTIZATION_US = 100
+SPIKEPACK_ZARR_CHUNK_SIZE = 1_000_000
+# Keep only Bombcell labels "good" and "non_soma_good" in the Zarr store.
+SPIKEPACK_GOOD_ONLY = True
 SPIKEPACK_OVERWRITE = True
 
 # Behavior/ephys alignment. SYNC_LINE is the zero-based digital line in the

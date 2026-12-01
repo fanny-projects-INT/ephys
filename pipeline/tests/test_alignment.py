@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from utils import detect_sync_events, match_events_one_to_one, robust_affine_fit
+from pipeline_utils import detect_sync_events, match_events_one_to_one, robust_affine_fit
 
 
 class AlignmentTests(unittest.TestCase):

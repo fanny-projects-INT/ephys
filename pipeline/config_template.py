@@ -12,13 +12,9 @@ os.environ.setdefault("TQDM_MININTERVAL", "2")
 from spikeinterface.sorters import get_default_sorter_params
 from spikeinterface.curation import bombcell_get_default_thresholds
 
-DATA_ROOT = Path("path/to/your/data")
-DB_PATH = DATA_ROOT / "your_db.feather"
-# Optional legacy root containing Rec/probeXX and alf/probeXX.
-LEGACY_DATA_ROOT = None
-MIGRATE_LEGACY_RECORDINGS = False
-LEGACY_HISTOLOGY_EXCLUDED_MICE = set()
-
+NAS_DATA_ROOT = Path(r"\\server\share\coregistration_db")
+DATA_ROOT = Path("D:/coregistration_db")
+DB_PATH = NAS_DATA_ROOT / "your_db.feather"
 # Dataset selection. Mice and dates are processed in the order listed here.
 # Dates use the YYYY_MM_DD format used in session names.
 SESSIONS_BY_MOUSE = {
@@ -99,9 +95,12 @@ EXPORT_N_JOBS = 2
 EXPORT_CHUNK_DURATION = "1s"
 
 # Compress the exported spike times and cluster labels into a separate
-# session/spikepack/probeXX shard, then validate the complete round trip.
+# session/spikepack/probeXX.zarr store, then validate the complete round trip.
 SPIKEPACK_ENABLED = True
 SPIKEPACK_QUANTIZATION_US = 100
+SPIKEPACK_ZARR_CHUNK_SIZE = 1_000_000
+# Set True to keep only Bombcell labels "good" and "non_soma_good".
+SPIKEPACK_GOOD_ONLY = False
 SPIKEPACK_OVERWRITE = True
 
 # Behavior/ephys alignment. SYNC_LINE is the zero-based digital line in the

@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from utils import (
+from pipeline_utils import (
     _IBL_EXPORT_QUALITY_METRICS,
     _IBL_EXPORT_QUALITY_METRIC_GROUPS,
     count_bombcell_invalid_metrics,

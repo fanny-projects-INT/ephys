@@ -2,6 +2,7 @@ from pathlib import Path
 import gc
 import hashlib
 import shutil
+import tempfile
 import json
 import os
 from time import perf_counter, sleep
@@ -250,7 +251,7 @@ def build_paths(session_name: str, data_root: Path) -> dict:
         rec_folder = rec_root / p
         ks_folder = ks_root / p
         alf_folder = alf_root / p
-        spikepack_folder = spikepack_root / p
+        spikepack_folder = spikepack_root / f"{p}.zarr"
         analyzer_folder = analyzer_root / p
         bombcell_folder = bombcell_root / p
         motion_folder = motion_root / p
@@ -373,121 +374,6 @@ def prepare_recordings_for_dredge(sess: dict) -> dict:
     sess["preprocess_info"] = preprocess_info
 
     return sess
-
-
-def migrate_legacy_recordings(
-    session_name: str,
-    legacy_data_root: Path,
-    data_root: Path,
-) -> None:
-    """Copy only legacy Rec files to the current rec tree, safely and resumably."""
-    mouse, date = session_name.split("_", 1)
-    legacy_session = Path(legacy_data_root) / mouse / date
-    source_rec = next(
-        (path for path in (legacy_session / "Rec", legacy_session / "rec") if path.is_dir()),
-        None,
-    )
-    if source_rec is None:
-        raise FileNotFoundError(
-            f"[{session_name}] No legacy Rec folder in {legacy_session}"
-        )
-
-    all_source_files = sorted(path for path in source_rec.rglob("*") if path.is_file())
-    source_files = []
-    for source in all_source_files:
-        if source.name.endswith((".ap.bin", ".lf.bin")):
-            compressed = source.with_suffix(".cbin")
-            compression_index = source.with_suffix(".ch")
-            if (
-                compressed.is_file()
-                and compressed.stat().st_size > 0
-                and compression_index.is_file()
-                and compression_index.stat().st_size > 0
-            ):
-                print(
-                    f"[{session_name}] using legacy compressed pair instead of "
-                    f"redundant raw file: {source.name}"
-                )
-                continue
-        source_files.append(source)
-    if not source_files:
-        raise FileNotFoundError(f"[{session_name}] No recording files in {source_rec}")
-
-    destination_rec = Path(data_root) / mouse / date / "rec"
-
-    def is_already_local(source: Path, destination: Path) -> bool:
-        if destination.is_file() and destination.stat().st_size == source.stat().st_size:
-            return True
-        if source.name.endswith((".ap.bin", ".lf.bin")):
-            compressed = destination.with_suffix(".cbin")
-            compression_index = destination.with_suffix(".ch")
-            return (
-                compressed.is_file()
-                and compressed.stat().st_size > 0
-                and compression_index.is_file()
-                and compression_index.stat().st_size > 0
-            )
-        return False
-
-    bytes_to_copy = 0
-    for source in source_files:
-        destination = destination_rec / source.relative_to(source_rec)
-        if not is_already_local(source, destination):
-            bytes_to_copy += source.stat().st_size
-
-    free_bytes = shutil.disk_usage(Path(data_root).anchor).free
-    if bytes_to_copy > free_bytes:
-        raise OSError(
-            f"[{session_name}] Not enough free space for migration: "
-            f"{bytes_to_copy / 1024**3:.1f} GiB needed, "
-            f"{free_bytes / 1024**3:.1f} GiB available"
-        )
-
-    print(
-        f"\nMigration NAS -> local: {session_name} | "
-        f"{bytes_to_copy / 1024**3:.1f} GiB remaining"
-    )
-    for source in source_files:
-        destination = destination_rec / source.relative_to(source_rec)
-        source_size = source.stat().st_size
-        if is_already_local(source, destination):
-            print(f"[{session_name}] already migrated: {destination.name}")
-            continue
-
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        temporary = destination.with_name(destination.name + ".copying")
-
-        copied_size = temporary.stat().st_size if temporary.exists() else 0
-        if copied_size > source_size:
-            temporary.unlink()
-            copied_size = 0
-
-        print(
-            f"[{session_name}] copying {source.name} "
-            f"({source_size / 1024**3:.1f} GiB)"
-            + (
-                f" from {copied_size / 1024**3:.1f} GiB"
-                if copied_size
-                else ""
-            )
-        )
-        # Copy explicitly in modest chunks. This is more reliable for large SMB
-        # files on Windows than shutil.copy2(), and preserves a partial transfer
-        # so an interrupted migration can continue instead of starting over.
-        with source.open("rb") as source_file:
-            source_file.seek(copied_size)
-            with temporary.open("ab" if copied_size else "wb") as destination_file:
-                while True:
-                    chunk = source_file.read(16 * 1024**2)
-                    if not chunk:
-                        break
-                    destination_file.write(chunk)
-        shutil.copystat(source, temporary)
-        if temporary.stat().st_size != source_size:
-            raise IOError(f"[{session_name}] Incomplete copy: {temporary}")
-        os.replace(temporary, destination)
-
-    print(f"[{session_name}] migration complete: {destination_rec}")
 
 
 def estimate_dredge_motion(
@@ -1046,7 +932,7 @@ def export_alf(
             )
 
             if histology_source_root is not None:
-                legacy_alf = (
+                source_alf = (
                     Path(histology_source_root)
                     / sess["mouse"]
                     / sess["date"]
@@ -1059,7 +945,7 @@ def export_alf(
                     "xyz_picks.json",
                     "prev_alignments.json",
                 ):
-                    source = legacy_alf / filename
+                    source = source_alf / filename
                     if source.is_file():
                         shutil.copy2(source, alf_folder / filename)
                         copied_histology.append(filename)
@@ -1630,4 +1516,230 @@ def compute_and_save_alignment(
             raise ValueError(f"[{tag}] Alignment QC failed: {'; '.join(qc_reasons)}")
 
     sess["alignment"] = alignment_results
+    return sess
+
+
+# Spikepack export and validation.
+def load_alf_spikes(alf_probe_folder: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Load and validate the two ALF arrays used by spikepack."""
+    times_path = alf_probe_folder / "spikes.times.npy"
+    clusters_path = alf_probe_folder / "spikes.clusters.npy"
+    missing = [path.name for path in (times_path, clusters_path) if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"Missing ALF file(s) in {alf_probe_folder}: {', '.join(missing)}"
+        )
+
+    times = np.load(times_path, mmap_mode="r", allow_pickle=False)
+    clusters = np.load(clusters_path, mmap_mode="r", allow_pickle=False)
+    if times.ndim != 1 or clusters.ndim != 1:
+        raise ValueError("spikes.times and spikes.clusters must be one-dimensional")
+    if times.size != clusters.size:
+        raise ValueError(
+            "spikes.times and spikes.clusters have different lengths: "
+            f"{times.size} != {clusters.size}"
+        )
+    if times.size and (not np.isfinite(times).all() or np.any(np.diff(times) < 0)):
+        raise ValueError("spikes.times must contain finite values sorted in ascending order")
+    if not np.issubdtype(clusters.dtype, np.integer):
+        raise TypeError(f"spikes.clusters must have an integer dtype, got {clusters.dtype}")
+    return times, clusters
+
+
+def directory_size(path: Path) -> int:
+    return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+
+
+def select_good_spikes(
+    times: np.ndarray,
+    clusters: np.ndarray,
+    bombcell_labels_path: Path,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Keep spikes from Bombcell good and non-somatic-good units only."""
+    if not bombcell_labels_path.is_file():
+        raise FileNotFoundError(f"Bombcell labels not found: {bombcell_labels_path}")
+    labels = pd.read_csv(bombcell_labels_path, index_col=0)
+    if "bombcell_label" not in labels.columns:
+        raise ValueError(
+            f"Missing bombcell_label column in {bombcell_labels_path}"
+        )
+    good_rows = labels["bombcell_label"].isin(["good", "non_soma_good"])
+    try:
+        good_cluster_ids = labels.index[good_rows].to_numpy(dtype=clusters.dtype)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Bombcell cluster IDs must be integers") from exc
+    if good_cluster_ids.size == 0:
+        raise ValueError(f"No good units found in {bombcell_labels_path}")
+
+    keep = np.isin(clusters, good_cluster_ids)
+    selected_times = np.asarray(times[keep])
+    selected_clusters = np.asarray(clusters[keep])
+    present_good_ids = np.unique(selected_clusters)
+    if present_good_ids.size == 0:
+        raise ValueError("No ALF spikes belong to a Bombcell good unit")
+    return selected_times, selected_clusters, present_good_ids
+
+
+def compress_alf_spikes(
+    alf_probe_folder: Path,
+    output: Path,
+    quantization_us: int = 100,
+    chunk_size: int = 1_000_000,
+    good_only: bool = False,
+    bombcell_labels_path: Path | None = None,
+    overwrite: bool = False,
+) -> dict[str, int | float | str | bool]:
+    """Create a spikepack Zarr store and verify its complete round trip."""
+    if quantization_us <= 0:
+        raise ValueError("quantization_us must be positive")
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    if output.exists() and not overwrite:
+        raise FileExistsError(f"Output already exists (use --overwrite): {output}")
+
+    try:
+        from importlib.metadata import version
+
+        from spikepack import read_zarr, write_zarr
+    except ImportError as exc:
+        raise RuntimeError(
+            "spikepack with Zarr support is not installed; run: "
+            "python -m pip install --upgrade "
+            "'spikepack[zarr] @ git+https://github.com/int-brain-lab/spikepack.git'"
+        ) from exc
+    zarr_version = version("zarr")
+    if int(zarr_version.split(".", 1)[0]) < 3:
+        raise RuntimeError(
+            f"spikepack Zarr output requires zarr>=3 (found {zarr_version}); run: "
+            "python -m pip install --upgrade 'zarr>=3'"
+        )
+
+    source_times, source_clusters = load_alf_spikes(alf_probe_folder)
+    source_cluster_ids = np.unique(source_clusters)
+    if good_only:
+        if bombcell_labels_path is None:
+            raise ValueError("bombcell_labels_path is required with good_only=True")
+        times, clusters, cluster_ids = select_good_spikes(
+            source_times,
+            source_clusters,
+            Path(bombcell_labels_path),
+        )
+    else:
+        times, clusters = source_times, source_clusters
+        cluster_ids = source_cluster_ids
+    output.parent.mkdir(parents=True, exist_ok=True)
+    temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}.tmp-", dir=output.parent))
+
+    try:
+        write_zarr(
+            temporary,
+            times_seconds=times,
+            labels=clusters,
+            quantization_us=quantization_us,
+            chunk_size=chunk_size,
+            extra_meta={
+                "source_format": "ALF",
+                "source_folder": str(alf_probe_folder.resolve()),
+                "unit_filter": "good_only" if good_only else "all",
+                "bombcell_labels": (
+                    str(Path(bombcell_labels_path).resolve())
+                    if good_only and bombcell_labels_path is not None
+                    else None
+                ),
+            },
+        )
+        decoded = read_zarr(temporary)
+        decoded_times = np.asarray(decoded["times"])
+        decoded_labels = np.asarray(decoded["labels"])
+
+        if decoded_times.shape != times.shape or decoded_labels.shape != clusters.shape:
+            raise RuntimeError("Round-trip changed the number of spikes")
+        if not np.array_equal(decoded_labels, clusters):
+            raise RuntimeError("Round-trip changed one or more cluster IDs")
+        if good_only and not np.isin(decoded_labels, cluster_ids).all():
+            raise RuntimeError("Round-trip contains a non-good cluster ID")
+
+        max_error_us = (
+            float(np.max(np.abs(decoded_times - times))) * 1e6 if times.size else 0.0
+        )
+        tolerance_us = quantization_us / 2 + 1e-6
+        if max_error_us > tolerance_us:
+            raise RuntimeError(
+                f"Round-trip timing error is {max_error_us:.6f} us; "
+                f"expected <= {quantization_us / 2:.6f} us"
+            )
+
+        source_bytes = int(times.nbytes + clusters.nbytes)
+        compressed_bytes = directory_size(temporary)
+        summary: dict[str, int | float | str | bool] = {
+            "source_folder": str(alf_probe_folder.resolve()),
+            "output_folder": str(output.resolve()),
+            "unit_filter": "good_only" if good_only else "all",
+            "n_source_spikes": int(source_times.size),
+            "n_spikes": int(times.size),
+            "n_source_clusters": int(source_cluster_ids.size),
+            "n_clusters": int(cluster_ids.size),
+            "quantization_us": quantization_us,
+            "chunk_size": chunk_size,
+            "container": "zarr",
+            "max_timing_error_us": max_error_us,
+            "cluster_labels_exact": True,
+            "source_bytes": source_bytes,
+            "compressed_bytes": compressed_bytes,
+            "compression_ratio": (
+                float(source_bytes / compressed_bytes) if compressed_bytes else 0.0
+            ),
+        }
+        (temporary / "validation.json").write_text(
+            json.dumps(summary, indent=2) + "\n", encoding="utf-8"
+        )
+
+        if output.exists():
+            shutil.rmtree(output)
+        temporary.replace(output)
+        return summary
+    except Exception:
+        shutil.rmtree(temporary, ignore_errors=True)
+        raise
+
+
+def compress_session_spikes(
+    sess: dict,
+    quantization_us: int = 100,
+    chunk_size: int = 1_000_000,
+    good_only: bool = False,
+    overwrite: bool = True,
+    stop_on_error: bool = False,
+) -> dict:
+    """Compress every selected probe after ALF export."""
+    session_name = sess["session_name"]
+    summaries = sess.setdefault("spikepack_summaries", {})
+    print(f"\nExport spikepack: {session_name}")
+
+    for probe, paths in sess["probes"].items():
+        tag = f"{session_name} | {probe}"
+        try:
+            summary = compress_alf_spikes(
+                alf_probe_folder=Path(paths["alf_folder"]),
+                output=Path(paths["spikepack_folder"]),
+                quantization_us=quantization_us,
+                chunk_size=chunk_size,
+                good_only=good_only,
+                bombcell_labels_path=(
+                    Path(paths["bombcell_folder"]) / "bombcell_labels.csv"
+                ),
+                overwrite=overwrite,
+            )
+            summaries[probe] = summary
+            print(
+                f"[{tag}] done | {summary['n_spikes']:,} spikes | "
+                f"filter={summary['unit_filter']} | "
+                f"{summary['compression_ratio']:.2f}x | "
+                f"max error {summary['max_timing_error_us']:.3f} us"
+            )
+        except Exception as exc:
+            if stop_on_error:
+                raise
+            print(f"[{tag}] failed: {exc}")
+
     return sess
