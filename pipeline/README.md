@@ -25,7 +25,7 @@ This pipeline runs the following steps for each session:
 
 Use the project environment:
 
-conda activate ephy_env_2
+conda activate ephy_env
 
 Install dependencies:
 
@@ -151,6 +151,17 @@ Copy recordings from the NAS, process them on D:, and publish completed results 
 
 python pipeline_run.py --session VF074_2026_04_02
 
+For a test folder such as `NAS_DATA_ROOT/TEST/2026_12_01/rec/probe00`,
+run a single probe without behavior alignment (no matching database row needed):
+
+```powershell
+python pipeline_run.py --session TEST_2026_12_01 --probe probe00 --skip-alignment
+```
+
+An explicitly named session does not need to be listed in `SESSION_LIST`.
+The probe still needs a complete AP recording (`.ap.cbin`, `.ap.ch`, `.ap.meta`,
+or the corresponding raw `.ap.bin` and `.ap.meta`).
+
 Set `NAS_DATA_ROOT`, `DATA_ROOT`, and `DB_PATH` in `config.py` first. The pipeline
 copies `rec/` (or `Rec/`) to `DATA_ROOT`, runs there, then
 copies completed outputs (`alf`, `spikepack`, `ks`, `sorting_analyzer`,
@@ -181,6 +192,10 @@ Spikepack compression runs after ALF export. It preserves the original ALF
 arrays, validates cluster IDs and timing accuracy, and writes `validation.json`
 in `spikepack/probeXX.zarr`. Configure it with `SPIKEPACK_QUANTIZATION_US`,
 `SPIKEPACK_GOOD_ONLY`, and `SPIKEPACK_OVERWRITE` in `config.py`.
+`SPIKEPACK_ENABLED = True` in the current configuration, so the normal run
+(including the `TEST_2026_12_01` command above) creates
+`TEST/2026_12_01/spikepack/probe00.zarr` locally on D: and publishes it to
+the same relative path on the NAS after the session succeeds.
 
 ---
 

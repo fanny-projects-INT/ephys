@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -162,9 +163,16 @@ if __name__ == "__main__":
     parser.add_argument(
         "--session",
         action="append",
-        help="Only process this configured session; repeat the option to select several",
+        help="Process a session named MOUSE_YYYY_MM_DD; repeat to select several",
+    )
+    parser.add_argument(
+        "--skip-alignment",
+        action="store_true",
+        help="Skip behavior/ephys alignment when the session is absent from the behavior database",
     )
     args = parser.parse_args()
+    if args.skip_alignment and args.alignment_only:
+        parser.error("--skip-alignment cannot be combined with --alignment-only")
 
     preprocessing_signature = get_preprocessing_signature(
         DREDGE_PRESET,
@@ -173,12 +181,10 @@ if __name__ == "__main__":
 
     selected_sessions = SESSION_LIST
     if args.session:
-        unknown_sessions = sorted(set(args.session) - set(SESSION_LIST))
-        if unknown_sessions:
-            raise ValueError(
-                "Session(s) not present in config: " + ", ".join(unknown_sessions)
-            )
-        selected_sessions = [name for name in SESSION_LIST if name in args.session]
+        selected_sessions = list(dict.fromkeys(args.session))
+        for name in selected_sessions:
+            if not re.fullmatch(r"[^_/\\]+_\d{4}_\d{2}_\d{2}", name):
+                parser.error(f"Invalid session name: {name}; expected MOUSE_YYYY_MM_DD")
 
     for session_name in selected_sessions:
         stage_recordings(session_name, NAS_DATA_ROOT, DATA_ROOT)
@@ -351,11 +357,12 @@ if __name__ == "__main__":
                 )
 
             # 10. Behavior/ephys alignment.
-            compute_and_save_alignment(
-                sess,
-                db_path=DB_PATH,
-                **ALIGNMENT_PARAMS,
-            )
+            if not args.skip_alignment:
+                compute_and_save_alignment(
+                    sess,
+                    db_path=DB_PATH,
+                    **ALIGNMENT_PARAMS,
+                )
 
             # 11. The large corrected signal is only a working file. Once all
             #     final outputs exist, keep the analyzer recordingless and free
