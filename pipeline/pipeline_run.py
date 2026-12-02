@@ -5,6 +5,9 @@ import re
 import shutil
 from pathlib import Path
 
+if __name__ == "__main__":
+    print("Loading pipeline and dependencies...", flush=True)
+
 from config import (
     DATA_ROOT,
     DB_PATH,
@@ -66,16 +69,28 @@ def _digest(path: Path) -> bytes:
     return digest.digest()
 
 
-def _copy_verified(source: Path, destination: Path) -> None:
+def _copy_verified(source: Path, destination: Path, *, show_progress: bool = False) -> None:
     if destination.is_file() and destination.stat().st_size == source.stat().st_size:
         if _digest(destination) == _digest(source):
+            if show_progress:
+                print(f"  Already copied: {source.name}", flush=True)
             return
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(destination.name + ".copying")
     if temporary.exists():
         temporary.unlink()
+    total = source.stat().st_size
+    if show_progress:
+        print(f"  Copying {source.name} ({total / 2**30:.1f} GiB)", flush=True)
+    copied = 0
+    next_report = 512 * 1024 * 1024
     with source.open("rb") as src, temporary.open("wb") as dst:
-        shutil.copyfileobj(src, dst, length=16 * 1024 * 1024)
+        for chunk in iter(lambda: src.read(16 * 1024 * 1024), b""):
+            dst.write(chunk)
+            copied += len(chunk)
+            if show_progress and copied >= next_report:
+                print(f"    {copied / 2**30:.1f}/{total / 2**30:.1f} GiB", flush=True)
+                next_report += 512 * 1024 * 1024
     if temporary.stat().st_size != source.stat().st_size or _digest(temporary) != _digest(source):
         raise IOError(f"Copy verification failed: {source} -> {temporary}")
     os.replace(temporary, destination)
@@ -87,6 +102,7 @@ def _session(root: Path, name: str) -> Path:
 
 
 def stage_recordings(name: str, nas_root: Path, local_root: Path) -> None:
+    print(f"[{name}] Checking recordings on NAS...", flush=True)
     source_session = _session(nas_root, name)
     source = next((p for p in (source_session / "rec", source_session / "Rec") if p.is_dir()), None)
     if source is None:
@@ -114,11 +130,12 @@ def stage_recordings(name: str, nas_root: Path, local_root: Path) -> None:
                 continue
             if path.with_suffix(".cbin").is_file() and path.with_suffix(".ch").is_file():
                 continue
-        _copy_verified(path, target)
-    print(f"[{name}] NAS recordings staged on {local_root}")
+        _copy_verified(path, target, show_progress=True)
+    print(f"[{name}] NAS recordings staged on {local_root}", flush=True)
 
 
 def publish_results(name: str, local_root: Path, nas_root: Path) -> None:
+    print(f"[{name}] Publishing results to NAS...", flush=True)
     source = _session(local_root, name)
     destination = _session(nas_root, name)
     files = []
@@ -134,6 +151,20 @@ def publish_results(name: str, local_root: Path, nas_root: Path) -> None:
     for path in files:
         _copy_verified(path, destination / path.relative_to(source))
     print(f"[{name}] {len(files)} result files verified on NAS: {destination}")
+
+
+def remove_local_recordings(name: str, local_root: Path) -> None:
+    """Free the staged raw data only after every result file was published."""
+    root = Path(local_root).resolve()
+    session = _session(root, name).resolve()
+    if (session / "rec").is_symlink():
+        raise ValueError(f"Refusing to remove a linked recording folder: {session / 'rec'}")
+    rec = (session / "rec").resolve()
+    if not session.is_relative_to(root) or not rec.is_relative_to(session):
+        raise ValueError(f"Refusing to remove recordings outside {root}: {rec}")
+    if rec.exists():
+        shutil.rmtree(rec)
+        print(f"[{name}] Removed local recording copy: {rec}", flush=True)
 
 
 if __name__ == "__main__":
@@ -370,3 +401,5 @@ if __name__ == "__main__":
             if REMOVE_PREPROCESSED_AFTER_SUCCESS:
                 remove_preprocessed_recording(sess, probe)
         publish_results(session_name, DATA_ROOT, NAS_DATA_ROOT)
+        if not args.analyzer_only:
+            remove_local_recordings(session_name, DATA_ROOT)

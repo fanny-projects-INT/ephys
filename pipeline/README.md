@@ -174,7 +174,10 @@ Set `NAS_DATA_ROOT`, `DATA_ROOT`, and `DB_PATH` in `config.py` first. The pipeli
 copies `rec/` (or `Rec/`) to `DATA_ROOT`, runs there, then
 copies completed outputs (`alf`, `spikepack`, `ks`, `sorting_analyzer`,
 `bombcell`, `motion`, `shift`, and `shift.txt` when present) back to the matching NAS session.
-It does not copy local `rec/` or `preprocessed/` back, or delete local results.
+It does not copy local `rec/` or `preprocessed/` back. After a successful full
+run and verified NAS publication, it removes the local `rec/` copy to free
+space on D:. If processing or publication fails, the local copy is retained
+for recovery. Other local results remain available on D:.
 Each copied file is verified with SHA-256 before replacing its NAS destination.
 An interrupted copy leaves a `.copying` file and can be retried. The behavior
 database is read from `DB_PATH`. Keep sufficient
