@@ -1,9 +1,12 @@
 """Spikepack Zarr 3 worker, run in .venv-spikepack."""
 
 import argparse
+import hashlib
 import json
+import os
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +40,43 @@ def load_alf_spikes(alf_probe_folder: Path) -> tuple[np.ndarray, np.ndarray]:
 
 def directory_size(path: Path) -> int:
     return sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+
+
+def _file_hash(path: Path) -> bytes:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(16 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.digest()
+
+
+def _publish_store(local_store: Path, output: Path, overwrite: bool) -> None:
+    """Copy a validated local Zarr store to its destination, then rename it."""
+    output.parent.mkdir(parents=True, exist_ok=True)
+    staging = output.with_name(f".{output.name}.copying-{uuid.uuid4().hex}")
+    backup = output.with_name(f".{output.name}.backup-{uuid.uuid4().hex}")
+    try:
+        shutil.copytree(local_store, staging)
+        for source in local_store.rglob("*"):
+            if source.is_file():
+                copied = staging / source.relative_to(local_store)
+                if copied.stat().st_size != source.stat().st_size or _file_hash(copied) != _file_hash(source):
+                    raise IOError(f"Spikepack copy verification failed: {copied}")
+        if output.exists():
+            if not overwrite:
+                raise FileExistsError(f"Output already exists: {output}")
+            os.replace(output, backup)
+        try:
+            os.replace(staging, output)
+        except Exception:
+            if backup.exists():
+                os.replace(backup, output)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 def select_good_spikes(
@@ -116,8 +156,7 @@ def compress_alf_spikes(
     else:
         times, clusters = source_times, source_clusters
         cluster_ids = source_cluster_ids
-    output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}.tmp-", dir=output.parent))
+    temporary = Path(tempfile.mkdtemp(prefix=f".{output.name}.tmp-"))
 
     try:
         write_zarr(
@@ -183,25 +222,104 @@ def compress_alf_spikes(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8"
         )
 
-        if output.exists():
-            shutil.rmtree(output)
-        temporary.replace(output)
+        _publish_store(temporary, output, overwrite=overwrite)
         return summary
-    except Exception:
+    finally:
         shutil.rmtree(temporary, ignore_errors=True)
-        raise
+
+
+def batch_spikepack(root: Path, *, quantization_us: int, chunk_size: int,
+                    good_only: bool, dry_run: bool) -> int:
+    """Process each recorded probe once, leaving validated outputs untouched."""
+    if not root.is_dir():
+        raise FileNotFoundError(f"Data root not found: {root}")
+    probes = sorted({
+        probe for pattern in ("*/????_??_??/rec/probe*", "*/????_??_??/Rec/probe*")
+        for probe in root.glob(pattern) if probe.is_dir()
+    })
+    counts = {"created": 0, "existing": 0, "existing_different": 0,
+              "unprocessed": 0, "failed": 0}
+    for rec_probe in probes:
+        session = rec_probe.parent.parent
+        name = f"{session.parent.name}_{session.name}/{rec_probe.name}"
+        alf = session / "alf" / rec_probe.name
+        labels = session / "bombcell" / rec_probe.name / "bombcell_labels.csv"
+        output = session / "spikepack" / f"{rec_probe.name}.zarr"
+        if not (alf / "spikes.times.npy").is_file() or not (alf / "spikes.clusters.npy").is_file():
+            print(f"SKIP {name}: no ALF spikes yet", flush=True)
+            counts["unprocessed"] += 1
+            continue
+        if good_only and not labels.is_file():
+            print(f"FAIL {name}: Bombcell labels missing", flush=True)
+            counts["failed"] += 1
+            continue
+        if output.exists():
+            try:
+                with (output / "validation.json").open(encoding="utf-8") as stream:
+                    validation = json.load(stream)
+                if (
+                    validation.get("cluster_labels_exact") is not True
+                    or float(validation.get("max_timing_error_us", float("inf")))
+                    > float(validation.get("quantization_us", 0)) / 2 + 1e-6
+                ):
+                    raise ValueError("existing validation is incomplete or invalid")
+                expected_filter = "good_only" if good_only else "all"
+                if (validation.get("unit_filter") != expected_filter
+                        or validation.get("quantization_us") != quantization_us):
+                    print(f"EXISTS-DIFFERENT {name}: validated output preserved; "
+                          "filter or quantization differs", flush=True)
+                    counts["existing_different"] += 1
+                else:
+                    print(f"EXISTS {name}: validated Spikepack already present", flush=True)
+                    counts["existing"] += 1
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                print(f"FAIL {name}: existing output requires review ({exc})", flush=True)
+                counts["failed"] += 1
+            continue
+        if dry_run:
+            print(f"PLAN {name}: {alf} -> {output}", flush=True)
+            counts["created"] += 1
+            continue
+        try:
+            summary = compress_alf_spikes(
+                alf, output, quantization_us=quantization_us,
+                chunk_size=chunk_size, good_only=good_only,
+                bombcell_labels_path=labels if good_only else None,
+            )
+            print(f"DONE {name}: {summary['n_spikes']:,} spikes, "
+                  f"{summary['compression_ratio']:.2f}x", flush=True)
+            counts["created"] += 1
+        except Exception as exc:
+            print(f"FAIL {name}: {exc}", flush=True)
+            counts["failed"] += 1
+    print(json.dumps({"dry_run": dry_run, "probes_found": len(probes), **counts}), flush=True)
+    return 1 if counts["failed"] else 0
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Compress one ALF probe with Zarr 3")
-    parser.add_argument("alf_probe_folder", type=Path)
-    parser.add_argument("output", type=Path)
+    parser = argparse.ArgumentParser(description="Compress ALF spikes with Zarr 3")
+    parser.add_argument("alf_probe_folder", type=Path, nargs="?")
+    parser.add_argument("output", type=Path, nargs="?")
+    parser.add_argument("--batch-root", type=Path, help="Process all probes under a data root")
+    parser.add_argument("--dry-run", action="store_true", help="Show batch actions without writing")
     parser.add_argument("--quantization-us", type=int, default=100)
     parser.add_argument("--chunk-size", type=int, default=1_000_000)
     parser.add_argument("--good-only", action="store_true")
     parser.add_argument("--bombcell-labels", type=Path)
     parser.add_argument("--overwrite", action="store_true")
     args = parser.parse_args()
+    if args.batch_root is not None:
+        if args.alf_probe_folder or args.output or args.bombcell_labels or args.overwrite:
+            parser.error("--batch-root cannot be combined with single-probe paths, --bombcell-labels or --overwrite")
+        raise SystemExit(batch_spikepack(
+            args.batch_root, quantization_us=args.quantization_us,
+            chunk_size=args.chunk_size, good_only=args.good_only,
+            dry_run=args.dry_run,
+        ))
+    if args.alf_probe_folder is None or args.output is None:
+        parser.error("provide ALF_FOLDER and OUTPUT, or use --batch-root")
+    if args.dry_run:
+        parser.error("--dry-run requires --batch-root")
     summary = compress_alf_spikes(
         alf_probe_folder=args.alf_probe_folder,
         output=args.output,

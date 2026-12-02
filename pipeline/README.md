@@ -208,6 +208,21 @@ in `spikepack/probeXX.zarr`. Configure it with `SPIKEPACK_QUANTIZATION_US`,
 `TEST/2026_12_01/spikepack/probe00.zarr` locally on D: and publishes it to
 the same relative path on the NAS after the session succeeds.
 The pipeline invokes `spikepack_worker.py` with `.venv-spikepack` automatically.
+The worker builds and validates the Zarr store in local temporary storage,
+then copies and verifies its files before publishing to the NAS.
+
+To add Spikepack to all already exported probes on the NAS without rerunning
+sorting or ALF export, first preview and then run the batch:
+
+```powershell
+.\.venv-spikepack\Scripts\python.exe .\spikepack_worker.py --batch-root "\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db" --good-only --dry-run
+.\.venv-spikepack\Scripts\python.exe .\spikepack_worker.py --batch-root "\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db" --good-only
+```
+
+The batch skips validated stores and probes without ALF spikes. An existing
+validated store with different filtering is reported as `EXISTS-DIFFERENT`
+and preserved; an invalid or incomplete store is reported as `FAIL` and
+never overwritten automatically.
 
 ---
 
