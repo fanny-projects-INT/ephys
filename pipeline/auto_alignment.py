@@ -129,6 +129,15 @@ def _depth_probabilities(features, prediction):
     return frame.groupby("depth", as_index=False).mean(numeric_only=True).sort_values("depth")
 
 
+def _current_xyz(locations: dict, channels) -> np.ndarray:
+    """Manual-alignment channel positions in metres; NaN for absent channels."""
+    nan = {"x": np.nan, "y": np.nan, "z": np.nan}
+    return np.asarray([
+        [locations.get(f"channel_{int(channel)}", nan)[axis] for axis in ("x", "y", "z")]
+        for channel in channels
+    ], dtype=float) / 1e6
+
+
 def _plot(*, features, xgb, transformer, current_path, atlas, result, ordered,
           output_path, delta_offset_um, title_note="official IBL alignment") -> None:
     import matplotlib
@@ -191,10 +200,7 @@ def _plot(*, features, xgb, transformer, current_path, atlas, result, ordered,
     from iblatlas.plots import plot_points_on_slice
     with current_path.open("r", encoding="utf-8") as stream:
         current_json = json.load(stream)
-    current_xyz = np.asarray([
-        [current_json[f"channel_{int(channel)}"][key] for key in ("x", "y", "z")]
-        for channel in ordered["channel"]
-    ], dtype=float) / 1e6
+    current_xyz = _current_xyz(current_json, ordered["channel"])
     proposed_xyz = np.asarray(result.channel_xyz, dtype=float)
     all_xyz_um = np.vstack([result.trace_xyz, current_xyz, proposed_xyz]) * 1e6
     centre = np.nanmean(all_xyz_um, axis=0)
@@ -278,16 +284,16 @@ def run_official_alignment(*, features_path: Path, xyz_picks_path: Path,
     mapped_track = ephys_alignment.sampling_trk[np.argmin(distances, axis=1)]
     with current_channel_locations_path.open("r", encoding="utf-8") as stream:
         current_locations = json.load(stream)
-    current_xyz = np.asarray([
-        [current_locations[f"channel_{int(channel)}"][axis] for axis in ("x", "y", "z")]
-        for channel in ordered["channel"]
-    ], dtype=float) / 1e6
+    current_xyz = _current_xyz(current_locations, ordered["channel"])
+    # Channels absent from the manual alignment (e.g. the reference channel)
+    # are left out of this descriptive before/after comparison.
+    known = np.isfinite(current_xyz).all(axis=1)
     current_distances = np.linalg.norm(
-        current_xyz[:, None, :] - ephys_alignment.xyz_samples[None, :, :], axis=2
+        current_xyz[known, None, :] - ephys_alignment.xyz_samples[None, :, :], axis=2
     )
     current_track = ephys_alignment.sampling_trk[np.argmin(current_distances, axis=1)]
-    delta_offset_um = float(np.median(mapped_track - current_track) * 1e6)
-    fitted_scale, _ = np.polyfit(current_track, mapped_track, 1)
+    delta_offset_um = float(np.median(mapped_track[known] - current_track) * 1e6)
+    fitted_scale, _ = np.polyfit(current_track, mapped_track[known], 1)
 
     fine_ids = atlas.get_labels(result.channel_xyz, mapping="Allen", mode="clip")
     fine = atlas.regions.get(fine_ids)

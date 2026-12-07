@@ -215,14 +215,16 @@ To add Spikepack to all already exported probes on the NAS without rerunning
 sorting or ALF export, first preview and then run the batch:
 
 ```powershell
-.\.venv-spikepack\Scripts\python.exe .\spikepack_worker.py --batch-root "\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db" --good-only --dry-run
-.\.venv-spikepack\Scripts\python.exe .\spikepack_worker.py --batch-root "\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db" --good-only
+.\.venv-spikepack\Scripts\python.exe .\spikepack_worker.py --batch-root "\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db" --good-only --replace-different --dry-run
+.\.venv-spikepack\Scripts\python.exe .\spikepack_worker.py --batch-root "\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db" --good-only --replace-different
 ```
 
-The batch skips validated stores and probes without ALF spikes. An existing
-validated store with different filtering is reported as `EXISTS-DIFFERENT`
-and preserved; an invalid or incomplete store is reported as `FAIL` and
-never overwritten automatically.
+The batch skips matching validated stores and probes without ALF spikes.
+`--replace-different` rebuilds validated stores whose filtering or
+quantization differs; other validated stores are untouched. Without this
+option, different stores are reported as `EXISTS-DIFFERENT` and preserved.
+An invalid or incomplete store is reported as `FAIL` and is never overwritten
+automatically.
 
 ---
 
