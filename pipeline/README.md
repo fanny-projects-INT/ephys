@@ -290,11 +290,16 @@ auto-alignment. The standalone script reads each probe's SpikeGLX AP file under
 and its `alf/probeXX/xyz_picks.json`. When the auto-alignment's absolute
 descriptive offset exceeds 750 um, it uses the original
 `alf/probeXX/channel_locations.json` instead. Change this guard with
-`--max-offset-um`. It skips probes without a completed
+`--max-offset-um`. A choice made in the lab app (Recordings > Alignment),
+saved as `auto_alignment/probeXX/alignment_choice.json` (`{"choice": "manual" | "auto", ...}`),
+overrides this rule: `manual` always uses `alf/probeXX/channel_locations.json`
+(no completed proposal needed) and `auto` always uses the proposal. It skips probes without a completed
 `alignment_proposal.json`. Review `auto_alignment/probeXX/alignment_comparison.png`
 before extraction; the proposal metadata marks these results `review_required`.
 First extract one recording and review its INFO
 log, then rerun without `--first` to append the remaining recordings:
+
+When the manual alignment is shifted in the app (steps of 50 µm, `manual_shift_um` in `alignment_choice.json`, > 0 = towards the brain surface), the app also writes `auto_alignment/probeXX/channel_locations.manual_shifted.json`: every channel translated by the shift along the track fitted to `xyz_picks.json`, with its Allen region read again. `extract_snippets.py` uses that file when the manual alignment is chosen with a non-zero shift.
 
 ```powershell
 .\.venv-snippets\Scripts\python.exe extract_snippets.py --data-root "D:\coregistration_db" --session VF087_2026_07_08 --output "D:\snippets\aligned.h5" --first

@@ -12,6 +12,25 @@ import sys
 from pathlib import Path
 
 
+def alignment_choice(path: Path) -> str | None:
+    """"manual" or "auto" when the alignment was chosen in the lab app, else None (offset rule)."""
+    try:
+        with path.open(encoding="utf-8") as stream:
+            value = json.load(stream).get("choice")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return value if value in ("manual", "auto") else None
+
+
+def manual_shift_um(path: Path) -> int:
+    """Shift of the manual alignment saved in the lab app (µm along the track, > 0 towards the surface), 0 if none."""
+    try:
+        with path.open(encoding="utf-8") as stream:
+            return int(round(float(json.load(stream).get("manual_shift_um") or 0)))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return 0
+
+
 def recordings(
     data_root: Path, sessions: list[str], max_offset_um: float,
     selected_probes: dict[str, set[str]] | None = None,
@@ -37,28 +56,50 @@ def recordings(
             proposed_locations = proposal / "channel_locations.proposed.json"
             original_locations = hist / "channel_locations.json"
             picks = hist / "xyz_picks.json"
-            if not (metadata.is_file() and proposed_locations.is_file() and picks.is_file()):
-                print(f"Skipping {session}/{probe.name}: auto-alignment proposal or histology track missing")
-                continue
-            with metadata.open(encoding="utf-8") as stream:
-                result = json.load(stream)
-            if result.get("status") != "completed":
-                print(f"Skipping {session}/{probe.name}: auto-alignment has not completed")
-                continue
-            offset = result.get("descriptive_delta_offset_um")
-            if not isinstance(offset, (int, float)) or not (-float("inf") < offset < float("inf")):
-                raise ValueError(f"Missing or invalid auto-alignment offset: {metadata}")
-            if abs(offset) > max_offset_um:
-                if not original_locations.is_file():
-                    raise FileNotFoundError(f"Original alignment needed for fallback: {original_locations}")
-                locations = original_locations
-                print(
-                    f"{session}/{probe.name}: offset {offset:.0f} um exceeds "
-                    f"{max_offset_um:.0f} um; using original channel locations"
-                )
+            # Choice made in the lab app (Recordings > Alignment); it overrides the offset rule.
+            choice = alignment_choice(proposal / "alignment_choice.json")
+            if choice == "manual":
+                if not (original_locations.is_file() and picks.is_file()):
+                    print(f"Skipping {session}/{probe.name}: manual alignment chosen but histology files missing")
+                    continue
+                shift = manual_shift_um(proposal / "alignment_choice.json")
+                if shift:
+                    # Written by the app when the shift was saved: the manual channels moved along the track.
+                    shifted = proposal / "channel_locations.manual_shifted.json"
+                    if not shifted.is_file():
+                        print(f"Skipping {session}/{probe.name}: manual shift {shift:+d} um saved but {shifted.name} is missing")
+                        continue
+                    locations = shifted
+                    print(f"{session}/{probe.name}: using the manual alignment shifted by {shift:+d} um (chosen in the app)")
+                else:
+                    locations = original_locations
+                    print(f"{session}/{probe.name}: using the manual alignment (chosen in the app)")
             else:
-                locations = proposed_locations
-                print(f"{session}/{probe.name}: offset {offset:.0f} um; using auto-alignment proposal")
+                if not (metadata.is_file() and proposed_locations.is_file() and picks.is_file()):
+                    print(f"Skipping {session}/{probe.name}: auto-alignment proposal or histology track missing")
+                    continue
+                with metadata.open(encoding="utf-8") as stream:
+                    result = json.load(stream)
+                if result.get("status") != "completed":
+                    print(f"Skipping {session}/{probe.name}: auto-alignment has not completed")
+                    continue
+                offset = result.get("descriptive_delta_offset_um")
+                if not isinstance(offset, (int, float)) or not (-float("inf") < offset < float("inf")):
+                    raise ValueError(f"Missing or invalid auto-alignment offset: {metadata}")
+                if choice == "auto":
+                    locations = proposed_locations
+                    print(f"{session}/{probe.name}: offset {offset:.0f} um; using the auto-alignment (chosen in the app)")
+                elif abs(offset) > max_offset_um:
+                    if not original_locations.is_file():
+                        raise FileNotFoundError(f"Original alignment needed for fallback: {original_locations}")
+                    locations = original_locations
+                    print(
+                        f"{session}/{probe.name}: offset {offset:.0f} um exceeds "
+                        f"{max_offset_um:.0f} um; using original channel locations"
+                    )
+                else:
+                    locations = proposed_locations
+                    print(f"{session}/{probe.name}: offset {offset:.0f} um; using auto-alignment proposal")
             ap_files = sorted(probe.glob("*.ap.cbin")) or sorted(probe.glob("*.ap.bin"))
             if len(ap_files) != 1:
                 raise ValueError(

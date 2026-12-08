@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -151,6 +152,61 @@ def publish_results(name: str, local_root: Path, nas_root: Path) -> None:
     for path in files:
         _copy_verified(path, destination / path.relative_to(source))
     print(f"[{name}] {len(files)} result files verified on NAS: {destination}")
+
+
+def _raw_matches_compression(raw: Path, ch_file: Path, meta_file: Path) -> bool:
+    """True when the .ch was made from exactly this raw file (SHA1 check)."""
+    with ch_file.open("r", encoding="utf-8") as stream:
+        compressed_sha1 = json.load(stream).get("sha1_uncompressed")
+    if not compressed_sha1:
+        return False
+    acquisition_sha1 = None
+    for line in meta_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if line.startswith("fileSHA1="):
+            acquisition_sha1 = line.split("=", 1)[1].strip()
+            break
+    if acquisition_sha1 is None:
+        # No acquisition hash in the metadata: hash the raw file itself.
+        digest = hashlib.sha1()
+        with raw.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(16 * 1024 * 1024), b""):
+                digest.update(chunk)
+        acquisition_sha1 = digest.hexdigest()
+    return compressed_sha1.upper() == acquisition_sha1.upper()
+
+
+def publish_recordings(name: str, local_root: Path, nas_root: Path) -> None:
+    """Send the locally compressed recordings to the NAS, then drop the NAS raw .bin.
+
+    Each .cbin/.ch/.meta is copied with a SHA-256 check against the local file.
+    The NAS .bin is deleted only once its compressed copy is on the NAS and the
+    .ch records the same uncompressed SHA1 as the acquisition metadata.
+    """
+    source = _session(local_root, name) / "rec"
+    nas_session = _session(nas_root, name)
+    destination = next(
+        (p for p in (nas_session / "rec", nas_session / "Rec") if p.is_dir()),
+        nas_session / "rec",
+    )
+    cbins = sorted(source.rglob("*.cbin")) if source.is_dir() else []
+    if not cbins:
+        print(f"[{name}] No local compressed recording to publish", flush=True)
+        return
+    print(f"[{name}] Publishing compressed recordings to NAS...", flush=True)
+    for cbin in cbins:
+        relative = cbin.relative_to(source)
+        for companion in (cbin, cbin.with_suffix(".ch"), cbin.with_suffix(".meta")):
+            if not companion.is_file():
+                raise FileNotFoundError(f"Missing compressed recording file: {companion}")
+            _copy_verified(companion, destination / companion.relative_to(source), show_progress=True)
+        nas_cbin = destination / relative
+        raw = nas_cbin.with_suffix(".bin")
+        if raw.is_file():
+            if not _raw_matches_compression(raw, nas_cbin.with_suffix(".ch"), nas_cbin.with_suffix(".meta")):
+                raise RuntimeError(f"Compressed copy does not match NAS raw file, keeping it: {raw}")
+            raw.unlink()
+            print(f"[{name}] Removed NAS raw file now stored compressed: {raw.name}", flush=True)
+    print(f"[{name}] Compressed recordings verified on NAS: {destination}", flush=True)
 
 
 def remove_local_recordings(name: str, local_root: Path) -> None:
@@ -402,4 +458,5 @@ if __name__ == "__main__":
                 remove_preprocessed_recording(sess, probe)
         publish_results(session_name, DATA_ROOT, NAS_DATA_ROOT)
         if not args.analyzer_only:
+            publish_recordings(session_name, DATA_ROOT, NAS_DATA_ROOT)
             remove_local_recordings(session_name, DATA_ROOT)
