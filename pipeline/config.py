@@ -22,9 +22,39 @@ NAS_RESULTS_ROOT = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\ephys")
 DB_PATH = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\data\database\full_db_all_rigs.feather")
 # Dataset selection. Mice and dates are processed in the order listed here.
 # Dates use the YYYY_MM_DD format used in session names.
+# Rerun with the 300-6000 Hz filter before DREDge (results processed between
+# 17 Sep and 9 Dec 2026 had analyzer outputs computed on the unfiltered signal).
+# VF074 2026_04_01 is left out: probe00 is done, run probe01 on its own with
+#   python pipeline_run.py --session VF074_2026_04_01 --probe probe01
 SESSIONS_BY_MOUSE = {
     "VF074": [
         "2026_04_02",
+        "2026_03_24",
+        "2026_03_25",
+        "2026_03_26",
+        "2026_03_31",
+    ],
+    "VF077": [
+        "2026_04_21",
+        "2026_04_28",
+        "2026_04_29",
+        "2026_04_30",
+    ],
+    "VF065": [
+        "2025_12_17",
+        "2025_12_18",
+    ],
+    "VF066": [
+        "2025_11_26",
+        "2025_12_04",
+    ],
+    "VF069": [
+        "2025_12_03",
+        "2025_12_04",
+        "2025_12_06",
+    ],
+    "VF071": [
+        "2025_12_18",
     ],
 }
 SESSION_LIST = [
@@ -61,7 +91,7 @@ KS_PARAMS.update(
 # Kilosort and the sorting analyzer then read.
 DREDGE_PRESET = "dredge_fast"
 DREDGE_OVERWRITE = True
-DREDGE_N_JOBS = 2
+DREDGE_N_JOBS = 6  # each worker peaks at ~1.3 GB of RAM
 DREDGE_CHUNK_DURATION = "1s"
 DREDGE_INTERPOLATION_KWARGS = {
     "border_mode": "force_extrapolate",
@@ -92,7 +122,7 @@ KS_REMOVE_EXISTING_FOLDER = True
 # DREDge interpolation is materialized once and kept as the canonical corrected
 # recording during processing. Remove it only after the complete probe succeeds.
 REMOVE_PREPROCESSED_AFTER_SUCCESS = True
-PREPROCESSED_CACHE_N_JOBS = 2
+PREPROCESSED_CACHE_N_JOBS = 6
 PREPROCESSED_CACHE_CHUNK_DURATION = "1s"
 
 ANALYZER_N_JOBS = 1

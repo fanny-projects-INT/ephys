@@ -61,7 +61,7 @@ KS_PARAMS.update(
 # Kilosort and the sorting analyzer then read.
 DREDGE_PRESET = "dredge_fast"
 DREDGE_OVERWRITE = True
-DREDGE_N_JOBS = 2
+DREDGE_N_JOBS = 6  # each worker peaks at ~1.3 GB of RAM
 DREDGE_CHUNK_DURATION = "1s"
 DREDGE_INTERPOLATION_KWARGS = {
     "border_mode": "force_extrapolate",
@@ -89,7 +89,7 @@ KS_REMOVE_EXISTING_FOLDER = True
 # DREDge interpolation is materialized once and kept as the canonical corrected
 # recording during processing. Remove it only after the complete probe succeeds.
 REMOVE_PREPROCESSED_AFTER_SUCCESS = True
-PREPROCESSED_CACHE_N_JOBS = 2
+PREPROCESSED_CACHE_N_JOBS = 6
 PREPROCESSED_CACHE_CHUNK_DURATION = "1s"
 
 ANALYZER_N_JOBS = 2
