@@ -9,9 +9,9 @@ This pipeline runs the following steps for each session:
 
 1. Compress raw .bin files to .cbin
 2. Load AP recordings
-3. Build the broadband sorting signal and a temporary high-pass DREDge view
+3. Filter the AP band (300-6000 Hz), interpolate bad channels, apply the median reference
 4. Estimate and apply non-rigid motion correction with DREDge AP
-5. Materialize the corrected broadband recording
+5. Materialize the corrected filtered recording
 6. Run Kilosort4 high-pass, whitening, and spike sorting
 7. Compute sorting analyzers
 8. Run Bombcell quality control using Sliding RP contamination
@@ -120,7 +120,7 @@ DATA_ROOT/
 rec: raw or compressed SpikeGLX recordings  
 ks: Kilosort4 outputs  
 motion: DREDge parameters, detected peaks, locations, and motion field  
-preprocessed: temporary broadband recording corrected with DREDge
+preprocessed: temporary filtered recording corrected with DREDge
 sorting_analyzer: SpikeInterface analyzer outputs  
 bombcell: Bombcell QC outputs  
 alf: exported ALF files for IBL GUI  
@@ -238,14 +238,14 @@ load_recordings
 
 prepare_recordings_for_dredge  
 → Phase shift and bad-channel detection  
-→ Broadband sorting signal: bad-channel interpolation and global median reference  
-→ DREDge view: temporary 300 Hz high-pass of that broadband signal  
+→ Band-pass 300-6000 Hz, bad-channel interpolation and global median reference  
+→ This one filtered signal is used by DREDge, Kilosort and the sorting analyzer  
 
 estimate_dredge_motion  
 → Detect peaks, localize them with grid convolution, then estimate non-rigid motion with `dredge_fast` / `dredge_ap`  
 
 apply_dredge_motion  
-→ Apply kriging motion interpolation to the broadband sorting branch, before whitening  
+→ Apply kriging motion interpolation to the filtered signal, before whitening  
 
 materialize_preprocessed_recordings  
 → Save the corrected recording permanently in `preprocessed/probeXX`  
@@ -333,9 +333,15 @@ recording, and the command exits with an error if any selection fails.
 - Works with compressed (.cbin) files  
 - DREDge is the only motion-correction implementation. Kilosort motion
   correction is disabled (`nblocks=0`).
-- Motion is estimated on a temporary high-pass view before whitening, but applied to a
-  separate broadband branch. Kilosort therefore applies the 300 Hz high-pass
-  only once; there is no duplicated SpikeInterface/Kilosort high-pass.
+- The AP band is filtered once (300-6000 Hz) before DREDge. Motion is estimated
+  and interpolated on that filtered signal, which Kilosort and the sorting
+  analyzer then both read. Kilosort's own 300 Hz high-pass on an already
+  filtered signal changes almost nothing.
+- Never give the sorting analyzer an unfiltered signal. From 17 Sep to 10 Dec
+  2026 it got one, and its waveforms, peak channels, depths, amplitudes, quality
+  metrics (hence Bombcell labels) and the exported RMS were dominated by the LFP
+  and per-channel offsets. Sessions processed in that period need their
+  analyzer, Bombcell, ALF and spikepack rebuilt.
 - The corrected recording in `preprocessed/` is a working cache. It is kept
   during DREDge, Kilosort, analyzer computation and ALF export, then removed
   only after the full probe and alignment succeed. A later analyzer rebuild

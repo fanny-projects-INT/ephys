@@ -54,8 +54,8 @@ KS_PARAMS.update(
 )
 
 # Fast SpikeInterface DREDge AP preset (grid-convolution peak localization).
-# Motion is estimated from a temporary 300 Hz high-pass view, then interpolated
-# onto the broadband sorting branch.
+# Motion is estimated and interpolated on the 300-6000 Hz band-passed signal that
+# Kilosort and the sorting analyzer then read.
 DREDGE_PRESET = "dredge_fast"
 DREDGE_OVERWRITE = True
 DREDGE_N_JOBS = 2

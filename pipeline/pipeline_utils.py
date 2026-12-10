@@ -321,7 +321,16 @@ def load_recordings(sess: dict) -> dict:
 
 
 def prepare_recordings_for_dredge(sess: dict) -> dict:
-    """Build separate broadband sorting and filtered DREDge branches."""
+    """Build the one filtered signal used by DREDge, Kilosort and the analyzers.
+
+    The AP band (300-6000 Hz) is filtered once, right after bad-channel
+    detection, as before DREDge was added. Motion is then estimated and
+    interpolated on that filtered signal (SpikeInterface asks for a filtered
+    recording for motion correction), and Kilosort and the sorting analyzer
+    read the same corrected signal. An unfiltered signal must never reach the
+    analyzer: its waveforms, peak channels, amplitudes and the exported RMS
+    would then be dominated by the LFP and the per-channel offsets.
+    """
     print(f"\nPreprocess before DREDge: {sess['session_name']}")
 
     recordings = sess["recordings"]
@@ -341,7 +350,11 @@ def prepare_recordings_for_dredge(sess: dict) -> dict:
 
         print(f"    bad channels: {len(bad_channel_ids)}")
 
-        sorting_recording = phase_corrected
+        sorting_recording = spre.bandpass_filter(
+            phase_corrected,
+            freq_min=300,
+            freq_max=6000,
+        )
         if len(bad_channel_ids) > 0:
             sorting_recording = spre.interpolate_bad_channels(
                 sorting_recording,
@@ -354,15 +367,9 @@ def prepare_recordings_for_dredge(sess: dict) -> dict:
             reference="global",
         )
 
-        # DREDge sees only a temporary high-pass view of the broadband sorting
-        # signal. Kilosort later filters the corrected sorting signal once.
-        motion_recording = spre.highpass_filter(
-            sorting_recording,
-            freq_min=300,
-        )
-
+        # DREDge estimates the motion on the very signal it then corrects.
         sorting_recordings[probe_name] = sorting_recording
-        motion_recordings[probe_name] = motion_recording
+        motion_recordings[probe_name] = sorting_recording
         preprocess_info[probe_name] = {
             "bad_channel_ids": list(bad_channel_ids),
             "channel_labels": list(channel_labels),
@@ -408,7 +415,7 @@ def apply_dredge_motion(
     sess: dict,
     interpolation_kwargs: dict | None = None,
 ) -> dict:
-    """Apply DREDge motion fields to the broadband sorting recordings."""
+    """Apply DREDge motion fields to the filtered sorting recordings."""
     if interpolation_kwargs is None:
         interpolation_kwargs = {}
 
@@ -438,13 +445,13 @@ def get_preprocessing_signature(
         "ordered_preprocessing": [
             {"phase_shift": {}},
             {"bad_channel_detection": {"method": "coherence+psd"}},
+            {"bandpass_filter": {"freq_min": 300, "freq_max": 6000}},
             {"bad_channel_interpolation": {}},
             {"common_reference": {"operator": "median", "reference": "global"}},
-            {"dredge_estimation_view_highpass_hz": 300},
         ],
         "dredge_preset": dredge_preset,
         "dredge_interpolation": interpolation_kwargs,
-        "sorting_branch_frequency_filter": None,
+        "motion_estimated_and_interpolated_on": "bandpass 300-6000 Hz",
     }
     return hashlib.sha256(
         json.dumps(recipe, sort_keys=True, default=str).encode("utf-8")

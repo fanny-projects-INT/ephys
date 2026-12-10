@@ -348,12 +348,12 @@ if __name__ == "__main__":
             )
             if not cache_is_current:
                 # 2. Phase correction and bad-channel detection.
-                # 3. Interpolate bad channels and apply global median reference,
-                #    then derive a temporary 300 Hz high-pass view for DREDge.
+                # 3. Band-pass 300-6000 Hz, interpolate bad channels and apply
+                #    global median reference: one filtered signal for every step.
                 prepare_recordings_for_dredge(sess)
 
                 # 4. Estimate non-rigid motion with the fast DREDge AP preset,
-                #    before whitening, then interpolate it on the broadband branch.
+                #    before whitening, then interpolate it on the same filtered signal.
                 estimate_dredge_motion(
                     sess,
                     preset=DREDGE_PRESET,
