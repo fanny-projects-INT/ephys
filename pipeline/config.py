@@ -15,7 +15,10 @@ from spikeinterface.sorters import get_default_sorter_params
 from spikeinterface.curation import bombcell_get_default_thresholds
 
 DATA_ROOT = Path("D:/coregistration_db")
+# Recordings (rec/) and histology (alf/<probe>/channel_locations.json, ...) are read here.
 NAS_DATA_ROOT = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db")
+# Every result (alf, spikepack, ks, sorting_analyzer, bombcell, motion, shift) is written here.
+NAS_RESULTS_ROOT = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\ephys")
 DB_PATH = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\data\database\full_db_all_rigs.feather")
 # Dataset selection. Mice and dates are processed in the order listed here.
 # Dates use the YYYY_MM_DD format used in session names.

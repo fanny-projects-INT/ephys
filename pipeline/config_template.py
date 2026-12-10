@@ -13,7 +13,10 @@ os.environ.setdefault("TQDM_MININTERVAL", "2")
 from spikeinterface.sorters import get_default_sorter_params
 from spikeinterface.curation import bombcell_get_default_thresholds
 
+# Recordings (rec/) and histology (alf/<probe>/channel_locations.json, ...) are read here.
 NAS_DATA_ROOT = Path(r"\\server\share\coregistration_db")
+# Every result (alf, spikepack, ks, sorting_analyzer, bombcell, motion, shift) is written here.
+NAS_RESULTS_ROOT = Path(r"\\server\share\ephys")
 DATA_ROOT = Path("D:/coregistration_db")
 DB_PATH = NAS_DATA_ROOT / "your_db.feather"
 # Dataset selection. Mice and dates are processed in the order listed here.

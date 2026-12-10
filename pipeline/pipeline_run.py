@@ -13,6 +13,7 @@ from config import (
     DATA_ROOT,
     DB_PATH,
     NAS_DATA_ROOT,
+    NAS_RESULTS_ROOT,
     SESSION_LIST,
     RESUME_AFTER_KILOSORT,
     RESUME_AFTER_ANALYZER,
@@ -301,7 +302,7 @@ if __name__ == "__main__":
                 db_path=DB_PATH,
                 **ALIGNMENT_PARAMS,
             )
-            publish_results(session_name, DATA_ROOT, NAS_DATA_ROOT)
+            publish_results(session_name, DATA_ROOT, NAS_RESULTS_ROOT)
             continue
 
         if args.export_only:
@@ -325,7 +326,7 @@ if __name__ == "__main__":
                     overwrite=SPIKEPACK_OVERWRITE,
                     stop_on_error=True,
                 )
-            publish_results(session_name, DATA_ROOT, NAS_DATA_ROOT)
+            publish_results(session_name, DATA_ROOT, NAS_RESULTS_ROOT)
             continue
 
         # Each probe completes this entire linear pipeline before the next one.
@@ -456,7 +457,7 @@ if __name__ == "__main__":
             #     the preprocessed disk space.
             if REMOVE_PREPROCESSED_AFTER_SUCCESS:
                 remove_preprocessed_recording(sess, probe)
-        publish_results(session_name, DATA_ROOT, NAS_DATA_ROOT)
+        publish_results(session_name, DATA_ROOT, NAS_RESULTS_ROOT)
         if not args.analyzer_only:
             publish_recordings(session_name, DATA_ROOT, NAS_DATA_ROOT)
             remove_local_recordings(session_name, DATA_ROOT)

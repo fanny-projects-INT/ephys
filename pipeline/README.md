@@ -51,6 +51,7 @@ Then edit it:
 
 from pathlib import Path
 NAS_DATA_ROOT = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\coregistration_db")
+NAS_RESULTS_ROOT = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\ephys")
 DATA_ROOT = Path(r"D:\coregistration_db")
 DB_PATH = Path(r"\\SynoINVIBE_Caze\INVIBE_team_Cazettes\data\database\full_db_all_rigs.feather")
 
@@ -170,15 +171,19 @@ An explicitly named session does not need to be listed in `SESSION_LIST`.
 The probe still needs a complete AP recording (`.ap.cbin`, `.ap.ch`, `.ap.meta`,
 or the corresponding raw `.ap.bin` and `.ap.meta`).
 
-Set `NAS_DATA_ROOT`, `DATA_ROOT`, and `DB_PATH` in `config.py` first. The pipeline
-copies `rec/` (or `Rec/`) to `DATA_ROOT`, runs there, then
-copies completed outputs (`alf`, `spikepack`, `ks`, `sorting_analyzer`,
-`bombcell`, `motion`, `shift`, and `shift.txt` when present) back to the matching NAS session.
+Set `NAS_DATA_ROOT`, `NAS_RESULTS_ROOT`, `DATA_ROOT`, and `DB_PATH` in `config.py`
+first. The pipeline copies `rec/` (or `Rec/`) from `NAS_DATA_ROOT` to `DATA_ROOT`,
+runs there, then copies completed outputs (`alf`, `spikepack`, `ks`,
+`sorting_analyzer`, `bombcell`, `motion`, `shift`, and `shift.txt` when present)
+to the matching session under `NAS_RESULTS_ROOT`. Recordings stay in
+`NAS_DATA_ROOT`, and the histology files of `alf/probeXX`
+(`channel_locations.json`, `xyz_picks.json`, `prev_alignments.json`) are still
+read from there.
 It does not copy local `rec/` or `preprocessed/` back. After a successful full
 run and verified NAS publication, it removes the local `rec/` copy to free
 space on D:. If processing or publication fails, the local copy is retained
 for recovery. Other local results remain available on D:.
-Each copied file is verified with SHA-256 before replacing its NAS destination.
+Each copied file is verified with SHA-256 before it is written to `NAS_RESULTS_ROOT`.
 An interrupted copy leaves a `.copying` file and can be retried. The behavior
 database is read from `DB_PATH`. Keep sufficient
 free space on D: for both the recordings and the temporary corrected signal.
