@@ -1555,10 +1555,18 @@ def compress_session_spikes(
                 str(quantization_us), "--chunk-size", str(chunk_size),
             ]
             if good_only:
-                command.extend([
-                    "--good-only", "--bombcell-labels",
-                    str(Path(paths["bombcell_folder"]) / "bombcell_labels.csv"),
-                ])
+                labels_path = Path(paths["bombcell_folder"]) / "bombcell_labels.csv"
+                if labels_path.is_file():
+                    labels = pd.read_csv(labels_path, index_col=0)
+                    n_good = int(labels.get("bombcell_label", pd.Series(dtype=str))
+                                 .isin(["good", "non_soma_good"]).sum())
+                    if n_good == 0:
+                        # A probe with no good unit has nothing to pack: skip it
+                        # instead of stopping the whole run.
+                        summaries[probe] = {"skipped": "no good units"}
+                        print(f"[{tag}] skipped | no good units in {labels_path}")
+                        continue
+                command.extend(["--good-only", "--bombcell-labels", str(labels_path)])
             if overwrite:
                 command.append("--overwrite")
             result = subprocess.run(command, capture_output=True, text=True)

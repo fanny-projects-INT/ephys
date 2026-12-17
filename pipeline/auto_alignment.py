@@ -359,6 +359,9 @@ def run_batch(*, data_root: Path, recordings: list[str], neuropixel_version: int
                 output_folder=output, overwrite=overwrite,
             )
             results[item] = {"features": feature_result, "alignment": alignment_result}
+            # The features now exist: (re)write the session YAML so the GUI finds them.
+            from alignment_gui_yaml import write_session_yaml_safely
+            write_session_yaml_safely(base)
         except Exception as exc:
             failures[item] = str(exc)
             print(f"ERROR {item}: {exc}")

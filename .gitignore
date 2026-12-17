@@ -221,3 +221,6 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 .pyc
+
+# IBL alignment GUI: its own git clone (see histo/README.md)
+histo/ibl-alignment-gui/

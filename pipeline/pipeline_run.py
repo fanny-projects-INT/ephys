@@ -40,6 +40,7 @@ from config import (
     SPIKEPACK_OVERWRITE,
     ALIGNMENT_PARAMS,
 )
+from alignment_gui_yaml import write_session_yaml_safely
 from pipeline_utils import (
     build_paths,
     compress_recordings,
@@ -153,6 +154,8 @@ def publish_results(name: str, local_root: Path, nas_root: Path) -> None:
     for path in files:
         _copy_verified(path, destination / path.relative_to(source))
     print(f"[{name}] {len(files)} result files verified on NAS: {destination}")
+    # Session YAML for the IBL alignment GUI, next to the histology in coregistration_db.
+    write_session_yaml_safely(_session(NAS_DATA_ROOT, name))
 
 
 def _raw_matches_compression(raw: Path, ch_file: Path, meta_file: Path) -> bool:
